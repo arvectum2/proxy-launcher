@@ -70,7 +70,7 @@ class ManagedNativeFixtureContract(unittest.TestCase):
         self.assertIn("=='apl_native_service'",runner)
         self.assertIn("'ro.kernel.qemu'",runner)
         self.assertIn("'ro.build.version.sdk'",runner)
-        self.assertIn("expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'reconnect':14,'pending':10,'fresh':1}",runner)
+        self.assertIn("expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'reconnect':14,'livebefore':11,'liveafter':11,'pending':10,'fresh':1}",runner)
         self.assertNotIn("'appops'",runner)
 
     def test_live_handoff_and_uncertain_ack_fixture(self):
@@ -86,5 +86,16 @@ class ManagedNativeFixtureContract(unittest.TestCase):
         self.assertIn('check(c.filesDir.resolve("fault-attempts").readLines()==listOf("markRestart"))',probe)
         self.assertIn('check(backupAccepts.get()==0 && disk.matches(raw))',probe)
         self.assertIn('service_uncertain_terminal_cleanup',probe)
+
+    def test_stalled_ipc_fixture_checks_before_and_after_admission(self):
+        build=(ROOT/'build.py').read_text()
+        probe=(ROOT/'NativeServiceProbe.kt').read_text()
+        self.assertIn('fault-before-admission',build)
+        self.assertIn('fault-after-commit-stall',build)
+        self.assertIn('Thread.sleep(7500)',build)
+        self.assertIn('elapsed in 3200L..6800L',probe)
+        self.assertIn('service_expired_admission_rejected',probe)
+        self.assertIn('service_late_commit_preserved',probe)
+        self.assertIn('check(backupAccepts.get()==0 && disk.matches(raw))',probe)
 
 if __name__=='__main__': unittest.main()

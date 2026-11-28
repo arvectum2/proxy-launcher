@@ -31,7 +31,7 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertIn('Binder.getCallingUid() == Process.myUid()',IPC)
         self.assertIn('else -> error("Unknown profile IPC method")',IPC)
         self.assertIn('require(if (needsId)',IPC)
-        self.assertIn('require(if (needsTime)',IPC)
+        self.assertIn('admit(extras,needsTime)',IPC)
         self.assertIn('MatrixCursor(PROFILE_COLUMNS',IPC)
         self.assertNotIn('"password"',re.search(r'private val PROFILE_COLUMNS = (.*)',IPC).group(1))
         self.assertIn('MAX_REPLY_BYTES',IPC)
@@ -41,9 +41,13 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertIn('acquireUnstableContentProviderClient(uri)',IPC)
         self.assertNotIn('resolver.call(',IPC)
         self.assertIn('failed.set(true)',IPC)
+        self.assertIn('future.get(remaining,TimeUnit.MILLISECONDS)',IPC)
+        self.assertIn('operationLock.tryLock(queueBudget,TimeUnit.MILLISECONDS)',IPC)
+        self.assertIn('deadline > now',IPC)
+        self.assertIn('session >= newestSession',IPC)
         self.assertIn('private fun failStorage()',VPN)
         fail=VPN.split('private fun failStorage()',1)[1].split('private fun failStart',1)[0]
-        self.assertNotIn('store.',fail)
+        self.assertNotIn('store.',fail.replace('store.invalidate()',''))
         self.assertIn('shutdownEngineSilently()',fail)
         self.assertIn('terminateVpnProcess()',fail)
         self.assertIn('require(loadProfileMetadata(id) != null && atMs >= 0)',STORE)
@@ -75,5 +79,24 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertIn('check_target();remove()',runner)
         self.assertIn("OWNER+'/.AuthorityDeathActivity'",runner)
         self.assertIn('PASS:seed',runner)
+
+    def test_bounded_ipc_and_lifecycle_fencing(self):
+        self.assertIn('Looper.myLooper() == Looper.getMainLooper()',IPC)
+        self.assertIn('putLong("deadline",deadline)',IPC)
+        self.assertIn('putBinder("token",token)',IPC)
+        self.assertIn('admit(extras,needsTime)',IPC)
+        self.assertIn('token.isBinderAlive',IPC)
+        self.assertIn('session >= newestSession',IPC)
+        self.assertIn('generation != sessionGeneration || terminal',VPN)
+        start=VPN.split('override fun onStartCommand',1)[1].split('override fun onRevoke',1)[0]
+        self.assertNotIn('store.',start)
+        self.assertIn('prepared.appExclusions',VPN)
+        revoke=VPN.split('override fun onRevoke()',1)[1].split('override fun onDestroy()',1)[0]
+        self.assertIn('mainHandler.post',revoke)
+        destroy=VPN.split('override fun onDestroy()',1)[1].split('private fun',1)[0]
+        self.assertIn('store.invalidate()',destroy)
+        self.assertIn('terminateVpnProcess()',destroy)
+        fail=VPN.split('private fun failStorage()',1)[1].split('private fun failStart',1)[0]
+        self.assertLess(fail.index('stopSelf()'),fail.index('shutdownEngineSilently()'))
 
 if __name__=='__main__': unittest.main()

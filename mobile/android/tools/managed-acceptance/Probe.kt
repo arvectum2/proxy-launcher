@@ -44,10 +44,12 @@ class Worker:Service() {
             }
             2 -> Process.killProcess(Process.myPid())
             5,6,7,8 -> {
+                val op=msg.what;val reply=msg.replyTo
+                Thread({
                 val success=runCatching {
                     check(packageName=="ru.arvectum.apl.acceptance")
                     val remote=VpnProfileStore(this)
-                    when(msg.what) {
+                    when(op) {
                         5 -> {
                             check(ManagedVpnProcessLease.enter(managedProfileGate(this))==ManagedCrashGate.Status.ACQUIRED)
                             check(runCatching { SecureProfileStore(this) }.isFailure)
@@ -84,7 +86,8 @@ class Worker:Service() {
                         }
                     }
                 }.isSuccess
-                msg.replyTo.send(Message.obtain(null,msg.what,if(success)1 else 0,Process.myPid()))
+                reply.send(Message.obtain(null,op,if(success)1 else 0,Process.myPid()))
+                },"fixture-runtime-ipc").start()
             }
             3,4 -> {
                 val a=managedProfileGate(this).acquire()
@@ -313,6 +316,23 @@ class RuntimeIpcProbe:Instrumentation() {
             check(runCatching {c.contentResolver.query(uri,null,null,null,null)?.close()}.isFailure)
             check(disk.matches(baseline))
             report.putString("ipc_protocol_rejects_invalid","PASS")
+            stage="admission"
+            val oldSession=SystemClock.elapsedRealtimeNanos()
+            val oldToken=Binder()
+            fun envelope(session:Long,token:IBinder,deadline:Long=SystemClock.elapsedRealtime()+3000)=Bundle().apply {
+                putLong("session",session);putBinder("token",token);putLong("deadline",deadline)
+            }
+            check(c.contentResolver.call(uri,"auto",null,envelope(oldSession,oldToken))?.getBoolean("ok")==true)
+            val newSession=SystemClock.elapsedRealtimeNanos()
+            val newToken=Binder()
+            check(newSession>oldSession)
+            check(c.contentResolver.call(uri,"auto",null,envelope(newSession,newToken))?.getBoolean("ok")==true)
+            for(request in listOf(envelope(oldSession,oldToken),envelope(newSession,oldToken),
+                    envelope(newSession,newToken,SystemClock.elapsedRealtime()-1))) {
+                check(c.contentResolver.call(uri,"markRestart",null,request)?.getBoolean("ok")==false)
+            }
+            check(disk.matches(baseline))
+            report.putString("ipc_expired_and_stale_admission","PASS")
             stage="marker"
             gate.acquire().lease!!.use {check(it.beginMutation())}
             worker=bind();request(worker,7);kill(worker)

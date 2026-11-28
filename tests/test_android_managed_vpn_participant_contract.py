@@ -18,7 +18,7 @@ class ManagedVpnParticipantContract(unittest.TestCase):
         self.assertNotIn('.close()',LEASE)
         self.assertNotIn('ManagedVpnProcessLease',VPN.split('override fun onDestroy()')[1].split('private fun')[0])
         start=VPN.split('override fun onStartCommand')[1].split('override fun onRevoke')[0]
-        self.assertLess(start.index('profileGateStatus !='),start.index('store.clearVpnProcessRestartPending()'))
+        self.assertLess(start.index('profileGateStatus !='),start.index('startTunnel(explicit = true)'))
         self.assertIn('startForegroundCompat',start)
         self.assertIn('return START_NOT_STICKY',start)
         self.assertIn('terminateVpnProcess()',start)

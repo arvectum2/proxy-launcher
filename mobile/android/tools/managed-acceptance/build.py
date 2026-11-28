@@ -64,6 +64,17 @@ if service_fixture:
     # Fault injection only in disposable provider copy, after a real committed handoff flag.
     ipc_copy=out/'VpnProfileStore.kt'
     ipc=ipc_source.read_text()
+    admission='                admit(extras,needsTime)'
+    assert ipc.count(admission)==1
+    ipc=ipc.replace(admission,"""                val fixtureContext=requireNotNull(context)
+                if(method=="markRestart" && fixtureContext.filesDir.resolve("fault-before-admission").exists()) {
+                    check(fixtureContext.packageName=="ru.arvectum.apl.acceptance")
+                    fixtureContext.filesDir.resolve("stall-at").writeText(SystemClock.elapsedRealtime().toString())
+                    fixtureContext.filesDir.resolve("fault-attempts").appendText("markRestart\\n")
+                    Thread.sleep(7500)
+                    fixtureContext.filesDir.resolve("stall-returned").writeText("done")
+                }
+"""+admission)
     guard='                    "markRestart" -> store.markVpnProcessRestartPending()'
     assert ipc.count(guard)==1
     ipc=ipc.replace(guard,"""                    "markRestart" -> {
@@ -74,6 +85,12 @@ if service_fixture:
                             fixture.filesDir.resolve("death-attempts").appendText(Process.myPid().toString()+"\\n")
                             Process.killProcess(Process.myPid())
                             error("Fixture authority terminated")
+                        }
+                        if(fixture.filesDir.resolve("fault-after-commit-stall").exists()) {
+                            fixture.filesDir.resolve("stall-at").writeText(SystemClock.elapsedRealtime().toString())
+                            fixture.filesDir.resolve("fault-attempts").appendText("markRestart\\n")
+                            Thread.sleep(7500)
+                            fixture.filesDir.resolve("stall-returned").writeText("done")
                         }
                         if(fixture.filesDir.resolve("fault-after-mark").exists()) {
                             fixture.filesDir.resolve("fault-attempts").appendText("markRestart\\n")

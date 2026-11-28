@@ -106,7 +106,10 @@ class NativeServiceProbe:Instrumentation() {
             val source=catalog.add("https://example.com/native-service-fixture")
             val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
             val reconnect=phase=="reconnect"
-            val fault=phase=="livefault" || reconnect
+            val beforeAdmission=phase=="livebefore"
+            val afterCommit=phase=="liveafter"
+            val stalled=beforeAdmission || afterCommit
+            val fault=phase=="livefault" || reconnect || stalled
             val live=phase=="live" || fault
             val auto=phase=="auto" || live
             val rejected=CountDownLatch(1)
@@ -232,7 +235,11 @@ class NativeServiceProbe:Instrumentation() {
                 clientRoundtrip();check(primaryPayload.await(3,TimeUnit.SECONDS))
                 report.putString("service_live_primary_payload","PASS")
                 // Simulate genuine loss of the previously functioning loopback proxy.
-                if(fault) c.filesDir.resolve("fault-after-mark").writeText("enabled")
+                if(fault) c.filesDir.resolve(when {
+                    beforeAdmission -> "fault-before-admission"
+                    afterCommit -> "fault-after-commit-stall"
+                    else -> "fault-after-mark"
+                }).writeText("enabled")
                 primaryServer!!.close()
                 if(fault) {
                     stage="uncertain_handoff"
@@ -242,16 +249,27 @@ class NativeServiceProbe:Instrumentation() {
                     }
                     waitUntil("Relay error missing"){ui.getTunnelState("")==ProxyVpnService.STATE_ERROR}
                     started=false
+                    if(stalled) {
+                        val elapsed=SystemClock.elapsedRealtime()-c.filesDir.resolve("stall-at").readText().toLong()
+                        check(elapsed in 3200L..6800L) { "Timeout cleanup took $elapsed ms" }
+                        check(!c.filesDir.resolve("stall-returned").exists())
+                        report.putString("service_ipc_bounded_cleanup","PASS")
+                    }
                     check(c.filesDir.resolve("fault-attempts").readLines()==listOf("markRestart"))
                     check(backupAccepts.get()==0)
                     val raw=disk.readVerified()
-                    check(raw==edited+mapOf("pool_recently_failed_profile_id" to primary.id,
+                    val expectedFailure=edited+mapOf("pool_recently_failed_profile_id" to primary.id,
                         "pool_recently_failed_at" to store.getRecentlyFailedAtMs(),
-                        "pool_last_failover_at" to store.getLastFailoverAtMs(),
-                        "vpn_process_restart_pending" to true))
+                        "pool_last_failover_at" to store.getLastFailoverAtMs())
+                    check(raw==if(beforeAdmission) expectedFailure else expectedFailure+("vpn_process_restart_pending" to true))
                     check(store.getLastAutoProfileId()==primary.id && store.getRecentlyFailedProfileId()==primary.id)
                     check(notifications.activeNotifications.none {it.id==1001})
                     gate.acquire().lease!!.use {check(it.isHeld())}
+                    // An already-admitted write may still own the authority monitor.
+                    // Observe its eventual completion before asking the UI to review.
+                    if(stalled) waitUntil("Stalled provider did not return",12000) {
+                        c.filesDir.resolve("stall-returned").exists()
+                    }
                     onMain {
                         val next=store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
                         check(next!=null);next.cancel()
@@ -267,6 +285,7 @@ class NativeServiceProbe:Instrumentation() {
                     report.putString("service_uncertain_write_no_retry","PASS")
                     report.putString("service_uncertain_terminal_cleanup","PASS")
                     report.putString("service_uncertain_state_preserved","PASS")
+                    if(stalled) report.putString(if(beforeAdmission) "service_expired_admission_rejected" else "service_late_commit_preserved","PASS")
                     if(!reconnect) {
                         report.putString("result","PASS");finish(0,report);return
                     }
