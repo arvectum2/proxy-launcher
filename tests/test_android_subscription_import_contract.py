@@ -51,4 +51,18 @@ class SubscriptionContract(unittest.TestCase):
             root=ET.parse(d/'subscription_import_strings.xml').getroot()
             self.assertEqual(len(root.findall('string')),4)
 
+    def test_real_tls_fixture_keeps_production_policy(self):
+        fixture=Path(__file__).resolve().parents[1]/'mobile/android/tools/managed-acceptance'
+        build=(fixture/'run-subscription-tls.py').read_text()
+        probe=(fixture/'SubscriptionTlsProbe.kt').read_text()
+        self.assertIn('publicDns(hostname, source.host, FixtureTls::resolve)',build)
+        self.assertIn('copy=out/"ProxySubscriptionFetch.kt"',build)
+        self.assertIn('requested.address==publicIp && requested.port==443',probe)
+        self.assertIn('super.connect(InetSocketAddress(loopback,FixtureTls.port),timeout)',probe)
+        self.assertIn('tls_hostname_rejected',probe)
+        self.assertIn('tls_private_dns_rejected',probe)
+        self.assertIn('tls_inflight_cancel',probe)
+        self.assertNotIn('hostnameVerifier',build)
+        self.assertNotIn('TrustAll',probe)
+
 if __name__ == '__main__': unittest.main()
