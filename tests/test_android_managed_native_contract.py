@@ -70,7 +70,21 @@ class ManagedNativeFixtureContract(unittest.TestCase):
         self.assertIn("=='apl_native_service'",runner)
         self.assertIn("'ro.kernel.qemu'",runner)
         self.assertIn("'ro.build.version.sdk'",runner)
-        self.assertIn("expected={'normal':9,'revoke':9,'auto':10,'pending':10,'fresh':1}",runner)
+        self.assertIn("expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'pending':10,'fresh':1}",runner)
         self.assertNotIn("'appops'",runner)
+
+    def test_live_handoff_and_uncertain_ack_fixture(self):
+        build=(ROOT/'build.py').read_text()
+        probe=(ROOT/'NativeServiceProbe.kt').read_text()
+        self.assertIn('primaryServer!!.close()',probe)
+        self.assertIn('it.pid!=firstPid',probe)
+        self.assertIn('service_live_primary_payload',probe)
+        self.assertIn('service_live_sticky_handoff',probe)
+        self.assertIn('service_live_runtime_preserved',probe)
+        self.assertIn("ipc_copy=out/'VpnProfileStore.kt'",build)
+        self.assertIn('Synthetic lost acknowledgement',build)
+        self.assertIn('check(c.filesDir.resolve("fault-attempts").readLines()==listOf("markRestart"))',probe)
+        self.assertIn('check(backupAccepts.get()==0 && disk.matches(raw))',probe)
+        self.assertIn('service_uncertain_terminal_cleanup',probe)
 
 if __name__=='__main__': unittest.main()

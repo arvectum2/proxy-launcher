@@ -51,4 +51,12 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertIn('runCatching { SecureProfileStore(this) }.isFailure',probe)
         self.assertIn('ManagedCrashTransaction.Outcome.APPLIED',probe)
 
+    def test_capacity_fixture_verifies_every_metadata_row(self):
+        probe=(ANDROID/'tools/managed-acceptance/Probe.kt').read_text()
+        self.assertIn('rows.size==2048',probe)
+        self.assertIn('rows.map {it.id}.toSet().size==2048',probe)
+        self.assertIn('rows.sumOf {it.name.length}>2_800_000',probe)
+        self.assertIn('ipc_capacity_2048',probe)
+        self.assertIn('check(disk.matches(baseline))',probe)
+
 if __name__=='__main__': unittest.main()

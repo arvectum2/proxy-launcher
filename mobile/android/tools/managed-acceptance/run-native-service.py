@@ -11,7 +11,7 @@ OWNER='ru.arvectum.apl.acceptance'
 CLIENT=OWNER+'.client'
 
 def cmd(*args):
-    return subprocess.check_output([str(ADB),'-s',SERIAL,*map(str,args)],text=True,timeout=60)
+    return subprocess.check_output([str(ADB),'-s',SERIAL,*map(str,args)],text=True,timeout=100)
 def remove():
     for package in (CLIENT,OWNER):
         if 'package:'+package in cmd('shell','pm','list','packages',package).splitlines():
@@ -30,7 +30,7 @@ def run(phase):
     print(phase, result,flush=True)
     assert 'INSTRUMENTATION_RESULT: result=PASS\n' in result.replace('\r','')
     assert 'INSTRUMENTATION_CODE: 0' in result
-    expected={'normal':9,'revoke':9,'auto':10,'pending':10,'fresh':1}[phase]
+    expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'pending':10,'fresh':1}[phase]
     assert sum(line.startswith('INSTRUMENTATION_RESULT: service_') and line.endswith('=PASS') for line in result.splitlines())==expected
 if __name__=='__main__':
     assert len(sys.argv)==2
@@ -38,7 +38,7 @@ if __name__=='__main__':
     assert all((root/name).is_file() for name in ('acceptance.apk','client.apk','ProxyVpnService.kt'))
     check_target()
     try:
-        for phase in ('normal','revoke','auto','pending'):
+        for phase in ('normal','revoke','auto','live','livefault','pending'):
             install(root);run(phase)
         run('fresh')
     finally:

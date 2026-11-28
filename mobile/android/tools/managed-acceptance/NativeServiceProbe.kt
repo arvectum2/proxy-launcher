@@ -80,10 +80,12 @@ class NativeServiceProbe:Instrumentation() {
             while(VpnService.prepare(a)!=null && SystemClock.elapsedRealtime()<consentDeadline) Thread.sleep(100)
             check(VpnService.prepare(a)==null);report.putString("service_consent","PASS")
             stage="loopback_proxy"
-            val local=ServerSocket(0,2,InetAddress.getByName("127.0.0.1"));server=local;local.soTimeout=18000
+            val local=ServerSocket(0,2,InetAddress.getByName("127.0.0.1"));server=local;local.soTimeout=55000
             val proxyError=AtomicReference<String?>();val proxyDone=CountDownLatch(1)
+            val backupAccepts=java.util.concurrent.atomic.AtomicInteger()
             thread(isDaemon=true,name="synthetic-loopback-proxy") {
                 try { for(expected in listOf("CONNECT example.com:443 ","CONNECT 192.0.2.17:18080 ")) local.accept().use { socket ->
+                    backupAccepts.incrementAndGet()
                     socket.soTimeout=8000;val input=socket.getInputStream().buffered();val output=socket.getOutputStream()
                     val headers=java.io.ByteArrayOutputStream();var end=false
                     while(headers.size()<4096) {
@@ -103,20 +105,37 @@ class NativeServiceProbe:Instrumentation() {
             val profile=ProxyProfile("fixture-anchor","A local fixture","127.0.0.1",local.localPort,ProxyType.HTTP)
             val source=catalog.add("https://example.com/native-service-fixture")
             val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
-            val auto=phase=="auto"
+            val fault=phase=="livefault"
+            val live=phase=="live" || fault
+            val auto=phase=="auto" || live
             val rejected=CountDownLatch(1)
+            val primaryPayload=CountDownLatch(1)
             val primary=if(auto) {
                 val unavailable=ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))
                 primaryServer=unavailable;unavailable.soTimeout=15000
                 thread(isDaemon=true,name="local-primary-reject") {
-                    runCatching { unavailable.accept().use { socket ->
-                        socket.soTimeout=5000
-                        val input=socket.getInputStream().bufferedReader()
-                        check(input.readLine().startsWith("CONNECT example.com:443 "))
-                        while(!input.readLine().isNullOrEmpty()) { }
-                        socket.getOutputStream().write("HTTP/1.1 503 Unavailable\r\n\r\n".toByteArray())
-                        socket.getOutputStream().flush();rejected.countDown()
-                    } }
+                    runCatching {
+                        for(expected in if(live) listOf("CONNECT example.com:443 ","CONNECT 192.0.2.17:18080 ") else listOf("CONNECT example.com:443 ")) {
+                            unavailable.accept().use { socket ->
+                                socket.soTimeout=8000
+                                val input=socket.getInputStream().buffered()
+                                val headers=java.io.ByteArrayOutputStream()
+                                while(headers.size()<4096) {
+                                    val byte=input.read();check(byte>=0);headers.write(byte)
+                                    if(headers.size()>=4 && headers.toString("US-ASCII").endsWith("\r\n\r\n")) break
+                                }
+                                check(headers.toString("US-ASCII").startsWith(expected))
+                                val output=socket.getOutputStream()
+                                output.write((if(live) "HTTP/1.1 200 Connection Established\r\n\r\n" else "HTTP/1.1 503 Unavailable\r\n\r\n").toByteArray())
+                                output.flush()
+                                if(expected.startsWith("CONNECT 192.")) {
+                                    check(input.readNBytes(9).contentEquals("APL-PROBE".toByteArray()))
+                                    output.write("APL-REPLY".toByteArray());output.flush();primaryPayload.countDown()
+                                }
+                            }
+                        }
+                        if(!live) rejected.countDown()
+                    }
                 }
                 ProxyProfile("fixture-primary","A unavailable primary","127.0.0.1",unavailable.localPort,ProxyType.HTTP)
             } else profile
@@ -136,8 +155,8 @@ class NativeServiceProbe:Instrumentation() {
             val ui=PoolUiStateStore(c)
             val state=AtomicReference("");val detail=AtomicReference("")
             val begun=System.currentTimeMillis()
-            fun waitUntil(label:String,condition:()->Boolean) {
-                val deadline=SystemClock.elapsedRealtime()+12000
+            fun waitUntil(label:String,timeout:Long=12000,condition:()->Boolean) {
+                val deadline=SystemClock.elapsedRealtime()+timeout
                 while(!condition() && SystemClock.elapsedRealtime()<deadline) Thread.sleep(100)
                 check(condition()){label}
             }
@@ -163,10 +182,10 @@ class NativeServiceProbe:Instrumentation() {
             val before=disk.readVerified()
             val expected=when {
                 phase=="pending" -> initial+("vpn_process_restart_pending" to false)
-                auto -> initial+("last_auto_profile_id" to profile.id)
+                auto -> initial+("last_auto_profile_id" to if(live) primary.id else profile.id)
                 else -> initial
             }
-            if(auto) {
+            if(auto && !live) {
                 check(rejected.await(3,TimeUnit.SECONDS))
                 check(store.getLastAutoProfileId()==profile.id && store.getPrimaryProfileId()==primary.id)
                 check(detail.get().contains(profile.name))
@@ -183,26 +202,94 @@ class NativeServiceProbe:Instrumentation() {
             report.putString("service_managed_lease","PASS")
             val ordinary=ProxyProfile("fixture-ordinary","Z ordinary","127.0.0.1",8082,ProxyType.HTTP)
             onMain { store.saveProfile(ordinary,null,false) }
-            val edited=disk.readVerified()
+            var edited=disk.readVerified()
             check(edited["profile.fixture-ordinary.host"]=="127.0.0.1")
             report.putString("service_ordinary_write","PASS")
             stage="client"
             val clientPackage="ru.arvectum.apl.acceptance.client"
             val clientUid=c.packageManager.getApplicationInfo(clientPackage,0).uid
             check(clientUid!=android.os.Process.myUid())
-            val received=CountDownLatch(1);val clientResult=AtomicReference<String?>()
+            val results=java.util.concurrent.LinkedBlockingQueue<String>()
             val r=object:BroadcastReceiver() {
                 override fun onReceive(context:Context,intent:Intent) {
                     if(intent.getIntExtra("uid",-1)==clientUid) {
-                        clientResult.set(intent.getStringExtra("result"));received.countDown()
+                        results.offer(intent.getStringExtra("result").orEmpty())
                     }
                 }
             }
             receiver=r
             c.registerReceiver(r,IntentFilter(c.packageName+".CLIENT_RESULT"),c.packageName+".FIXTURE",null,Context.RECEIVER_EXPORTED)
-            onMain { a.startActivity(Intent().setClassName(clientPackage,clientPackage+".NativeClient").putExtra("revoke",revoke)) }
-            check(received.await(25,TimeUnit.SECONDS)) { "Client result timed out" }
-            check(clientResult.get()=="PASS") { clientResult.get().orEmpty() }
+            fun clientRoundtrip() {
+                onMain { a.startActivity(Intent().setClassName(clientPackage,clientPackage+".NativeClient").putExtra("revoke",revoke)) }
+                val result=results.poll(20,TimeUnit.SECONDS)
+                check(result=="PASS") { result ?: "Client result timed out" }
+            }
+            if(live) {
+                stage="live_initial"
+                val firstPid=manager.runningAppProcesses.single {it.processName==c.packageName+":vpn"}.pid
+                check(store.getLastAutoProfileId()==primary.id && detail.get().contains(primary.name))
+                clientRoundtrip();check(primaryPayload.await(3,TimeUnit.SECONDS))
+                report.putString("service_live_primary_payload","PASS")
+                // Simulate genuine loss of the previously functioning loopback proxy.
+                if(fault) c.filesDir.resolve("fault-after-mark").writeText("enabled")
+                primaryServer!!.close()
+                if(fault) {
+                    stage="uncertain_handoff"
+                    waitUntil("No terminal IPC failure",45000) {
+                        state.get()==ProxyVpnService.STATE_ERROR &&
+                            manager.runningAppProcesses?.none {it.processName==c.packageName+":vpn"}==true
+                    }
+                    waitUntil("Relay error missing"){ui.getTunnelState("")==ProxyVpnService.STATE_ERROR}
+                    started=false
+                    check(c.filesDir.resolve("fault-attempts").readLines()==listOf("markRestart"))
+                    check(backupAccepts.get()==0)
+                    val raw=disk.readVerified()
+                    check(raw==edited+mapOf("pool_recently_failed_profile_id" to primary.id,
+                        "pool_recently_failed_at" to store.getRecentlyFailedAtMs(),
+                        "pool_last_failover_at" to store.getLastFailoverAtMs(),
+                        "vpn_process_restart_pending" to true))
+                    check(store.getLastAutoProfileId()==primary.id && store.getRecentlyFailedProfileId()==primary.id)
+                    check(notifications.activeNotifications.none {it.id==1001})
+                    gate.acquire().lease!!.use {check(it.isHeld())}
+                    onMain {
+                        val next=store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
+                        check(next!=null);next.cancel()
+                    }
+                    check(disk.matches(raw))
+                    // A sticky restart normally occurs after ~9s on this AVD. Observe beyond that window.
+                    Thread.sleep(12000)
+                    check(manager.runningAppProcesses?.none {it.processName==c.packageName+":vpn"}==true)
+                    check(backupAccepts.get()==0 && disk.matches(raw))
+                    check(c.filesDir.resolve("fault-attempts").readLines()==listOf("markRestart"))
+                    val exits=manager.getHistoricalProcessExitReasons(c.packageName,0,20).filter {it.timestamp>=begun && it.processName==c.packageName+":vpn"}
+                    check(exits.isNotEmpty() && exits.none {it.reason in setOf(ApplicationExitInfo.REASON_CRASH,ApplicationExitInfo.REASON_CRASH_NATIVE,ApplicationExitInfo.REASON_ANR)})
+                    report.putString("service_uncertain_write_no_retry","PASS")
+                    report.putString("service_uncertain_terminal_cleanup","PASS")
+                    report.putString("service_uncertain_state_preserved","PASS")
+                    report.putString("result","PASS");finish(0,report);return
+                }
+                stage="live_handoff"
+                waitUntil("Sticky VPN handoff did not complete",45000) {
+                    state.get()==ProxyVpnService.STATE_CONNECTED && detail.get().contains(profile.name) &&
+                        manager.runningAppProcesses?.any {it.processName==c.packageName+":vpn" && it.pid!=firstPid}==true
+                }
+                check(store.getRecentlyFailedProfileId()==primary.id)
+                check(store.getRecentlyFailedAtMs()>0 && store.getLastFailoverAtMs()>0)
+                check(store.getLastAutoProfileId()==profile.id && store.getPrimaryProfileId()==primary.id)
+                val after=disk.readVerified()
+                check(after["vpn_process_restart_pending"]==false)
+                check(after["profile.fixture-ordinary.host"]=="127.0.0.1")
+                check(after==edited+mapOf("last_auto_profile_id" to profile.id,
+                    "pool_recently_failed_profile_id" to primary.id,
+                    "pool_recently_failed_at" to store.getRecentlyFailedAtMs(),
+                    "pool_last_failover_at" to store.getLastFailoverAtMs(),
+                    "vpn_process_restart_pending" to false))
+                edited=after
+                report.putString("service_live_sticky_handoff","PASS")
+                report.putString("service_live_runtime_preserved","PASS")
+                stage="live_backup_payload"
+            }
+            clientRoundtrip()
             report.putString("service_distinct_uid","PASS")
             check(proxyDone.await(3,TimeUnit.SECONDS));check(proxyError.get()==null){proxyError.get().orEmpty()}
             report.putString("service_loopback_payload","PASS")

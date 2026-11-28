@@ -43,7 +43,7 @@ class Worker:Service() {
                 msg.replyTo.send(Message.obtain(null,1,status.ordinal,Process.myPid()))
             }
             2 -> Process.killProcess(Process.myPid())
-            5,6,7 -> {
+            5,6,7,8 -> {
                 val success=runCatching {
                     check(packageName=="ru.arvectum.apl.acceptance")
                     val remote=VpnProfileStore(this)
@@ -72,6 +72,16 @@ class Worker:Service() {
                             check(!remote.consumeVpnProcessRestartPending())
                         }
                         7 -> check(runCatching { remote.markVpnProcessRestartPending() }.exceptionOrNull() is VpnProfileStoreUnavailable)
+                        8 -> {
+                            val rows=remote.listProfiles()
+                            check(rows.size==2048 && rows.map {it.id}.toSet().size==2048)
+                            check(rows.all {row ->
+                                val index=row.id.removePrefix("capacity-").toInt()
+                                index in 0..2047 && row.name=="fixture-$index-"+"x".repeat(1400) &&
+                                    row.host=="row-$index.invalid" && row.port==8080 && row.passwordRef==null
+                            })
+                            check(rows.sumOf {it.name.length}>2_800_000)
+                        }
                     }
                 }.isSuccess
                 msg.replyTo.send(Message.obtain(null,msg.what,if(success)1 else 0,Process.myPid()))
@@ -179,7 +189,8 @@ class Probe:Instrumentation() {
 
 /** Separate worker exercises runtime IPC writes and the default-process profile authority. */
 class RuntimeIpcProbe:Instrumentation() {
-    override fun onCreate(arguments:Bundle?) {super.onCreate(arguments);start()}
+    private var phase=""
+    override fun onCreate(arguments:Bundle?) {super.onCreate(arguments);phase=arguments?.getString("phase").orEmpty();start()}
     override fun onStart() {
         val c=targetContext;val report=Bundle();var stage="init"
         val thread=HandlerThread("runtime-ipc-test").apply {start()}
@@ -201,7 +212,7 @@ class RuntimeIpcProbe:Instrumentation() {
         fun request(b:IBinder,op:Int) {
             val done=CountDownLatch(1);var ok=false
             val reply=Messenger(Handler(thread.looper){m -> ok=m.arg1==1 && m.arg2!=Process.myPid();done.countDown();true})
-            Messenger(b).send(Message.obtain(null,op).apply {replyTo=reply});await(done);check(ok)
+            Messenger(b).send(Message.obtain(null,op).apply {replyTo=reply});check(done.await(25,TimeUnit.SECONDS));check(ok)
         }
         fun kill(b:IBinder) {
             val dead=CountDownLatch(1);b.linkToDeath({dead.countDown()},0)
@@ -213,6 +224,27 @@ class RuntimeIpcProbe:Instrumentation() {
             val store=SecureProfileStore(c);val catalog=SecureSubscriptionStore(c)
             val gate=managedProfileGate(c)
             val disk=ManagedPreferenceDiskVerifier(c.dataDir.toPath().resolve("shared_prefs/apl_mobile_profiles_v1.xml"))
+            if(phase=="capacity") {
+                stage="capacity"
+                // Seed only the disposable package with one exact old-schema XML transaction.
+                val prefs=c.getSharedPreferences("apl_mobile_profiles_v1",Context.MODE_PRIVATE)
+                check(prefs.all.isEmpty())
+                val ids=(0..2047).map {"capacity-$it"}.toSet()
+                val editor=prefs.edit().putStringSet("profile_ids",ids)
+                for(i in 0..2047) {
+                    val key="profile.capacity-$i."
+                    editor.putString(key+"name","fixture-$i-"+"x".repeat(1400))
+                        .putString(key+"host","row-$i.invalid").putInt(key+"port",8080)
+                        .putString(key+"type","HTTP")
+                }
+                check(editor.commit())
+                val baseline=disk.readVerified()
+                check(store.listProfiles().size==2048)
+                val worker=bind();request(worker,8);kill(worker)
+                check(disk.matches(baseline))
+                report.putString("ipc_capacity_2048","PASS")
+                report.putString("result","PASS");finish(0,report);return
+            }
             val anchor=ru.arvectum.proxylauncher.model.ProxyProfile("runtime-anchor","A anchor","anchor.invalid",8080,
                 ru.arvectum.proxylauncher.model.ProxyType.HTTP,"fixture")
             val secondary=anchor.copy(id="runtime-secondary",name="B secondary",host="secondary.invalid",username=null)
