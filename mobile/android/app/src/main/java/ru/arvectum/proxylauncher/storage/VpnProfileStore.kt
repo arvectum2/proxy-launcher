@@ -3,6 +3,7 @@ package ru.arvectum.proxylauncher.storage
 import android.app.ActivityManager
 import android.app.Application
 import android.content.ContentProvider
+import android.content.ContentProviderClient
 import android.content.ContentValues
 import android.content.Context
 import android.database.Cursor
@@ -13,6 +14,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Parcel
 import android.os.Process
+import java.util.concurrent.atomic.AtomicBoolean
 import ru.arvectum.proxylauncher.model.PrimaryRestorePolicy
 import ru.arvectum.proxylauncher.model.ProxyProfile
 import ru.arvectum.proxylauncher.model.ProxyType
@@ -123,17 +125,36 @@ internal class VpnProfileStoreUnavailable : IllegalStateException("VPN profile s
 internal class VpnProfileStore(context: Context) {
     private val resolver = context.applicationContext.contentResolver
     private val uri = Uri.parse("content://"+context.packageName+".vpnprofiles")
-    private fun call(method: String, arg: String? = null, at: Long? = null): Bundle {
-        val reply = try { resolver.call(uri, method, arg, at?.let { Bundle().apply { putLong("at", it) } }) }
-        catch (_: Exception) { throw VpnProfileStoreUnavailable() }
+    private val failed = AtomicBoolean(false)
+
+    // An unstable client reports provider death instead of establishing a stable
+    // dependency that lets Android kill this VPN process with the authority.
+    // Never reacquire/retry a failed transaction: it may already have committed.
+    private inline fun <T> access(block: (ContentProviderClient) -> T): T {
+        if (failed.get()) throw VpnProfileStoreUnavailable()
+        try {
+            val client = resolver.acquireUnstableContentProviderClient(uri)
+                ?: throw VpnProfileStoreUnavailable()
+            return client.use {
+                if (failed.get()) throw VpnProfileStoreUnavailable()
+                block(it)
+            }
+        } catch (_: Exception) {
+            failed.set(true)
+            throw VpnProfileStoreUnavailable()
+        }
+    }
+
+    private fun call(method: String, arg: String? = null, at: Long? = null): Bundle = access { client ->
+        val reply = client.call(method, arg, at?.let { Bundle().apply { putLong("at", it) } })
         if (reply?.getBoolean("ok") != true) throw VpnProfileStoreUnavailable()
-        return reply
+        reply
     }
     fun isAutoProfileSelection() = call("auto").getBoolean("bool")
     fun loadActive() = call("active").getBundle("profile")?.let { ResolvedProxyProfile(it.profile(),it.getString("password")) }
     fun loadProfile(id: String) = call("load",id).getBundle("profile")?.let { ResolvedProxyProfile(it.profile(),it.getString("password")) }
-    fun listProfiles(): List<ProxyProfile> = try {
-        requireNotNull(resolver.query(uri.buildUpon().appendPath("profiles").build(),null,null,null,null)).use { cursor ->
+    fun listProfiles(): List<ProxyProfile> = access { client ->
+        requireNotNull(client.query(uri.buildUpon().appendPath("profiles").build(),null,null,null,null)).use { cursor ->
             check(cursor.columnNames.contentEquals(PROFILE_COLUMNS))
             buildList {
                 while(cursor.moveToNext()) add(ProxyProfile(cursor.getString(0),cursor.getString(1),
@@ -141,7 +162,7 @@ internal class VpnProfileStore(context: Context) {
                     cursor.getString(5),cursor.getString(6)))
             }
         }
-    } catch (_: Exception) { throw VpnProfileStoreUnavailable() }
+    }
     fun getPrimaryProfileId() = call("primary").getString("id")
     fun getLastAutoProfileId() = call("lastAuto").getString("id")
     fun getRecentlyFailedProfileId() = call("failed").getString("id")

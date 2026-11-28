@@ -205,6 +205,9 @@ class ProxyVpnService : VpnService() {
 
             val prepared = try {
                 proxyPrepared.copy(siteExclusions = resolveSiteExclusions())
+            } catch (_: VpnProfileStoreUnavailable) {
+                mainHandler.post { if (generation == sessionGeneration && !stopping) failStorage() }
+                return@Thread
             } catch (e: Exception) {
                 failStartFromWorker(
                     generation,
@@ -337,6 +340,9 @@ class ProxyVpnService : VpnService() {
                 runCatching { builder.addDisallowedApplication(excludedPackage) }
             }
             builder.establish() ?: error("VpnService.Builder.establish() returned null")
+        } catch (_: VpnProfileStoreUnavailable) {
+            failStorage()
+            return
         } catch (_: Exception) {
             failStartForSession(generation, "Android не смог создать VPN-интерфейс")
             return

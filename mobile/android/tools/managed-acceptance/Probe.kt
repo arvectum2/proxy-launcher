@@ -96,6 +96,27 @@ class Worker:Service() {
         }
         true
     })
+    override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
+        check(packageName=="ru.arvectum.apl.acceptance")
+        check(intent?.action=="fixture.authority-death")
+        Thread({
+            val outcome=runCatching {
+                check(ManagedVpnProcessLease.enter(managedProfileGate(this))==ManagedCrashGate.Status.ACQUIRED)
+                val client=VpnProfileStore(this)
+                check(!client.isAutoProfileSelection())
+                check(runCatching {client.markVpnProcessRestartPending()}.exceptionOrNull() is VpnProfileStoreUnavailable)
+                check(runCatching {client.markVpnProcessRestartPending()}.exceptionOrNull() is VpnProfileStoreUnavailable)
+                val evidence=ManagedRecoveryEvidence.open(filesDir.resolve("death-evidence").readBytes(),key(false))
+                val raw=ManagedPreferenceDiskVerifier(dataDir.toPath().resolve("shared_prefs/apl_mobile_profiles_v1.xml")).readVerified()
+                check(evidence.classify(raw)==ManagedRecoveryEvidence.State.AFTER)
+                check(filesDir.resolve("death-attempts").readLines().size==1)
+            }
+            filesDir.resolve("death-observer-result").writeText(if(outcome.isSuccess) "PASS" else "FAIL:"+outcome.exceptionOrNull()?.javaClass?.simpleName)
+            stopSelf()
+            Process.killProcess(Process.myPid())
+        },"fixture-death-observer").start()
+        return START_NOT_STICKY
+    }
     override fun onBind(intent:Intent):IBinder=messenger.binder
     override fun onDestroy() { noBackupFilesDir.resolve("worker-destroyed").writeText("destroyed");super.onDestroy() }
 }
@@ -301,5 +322,81 @@ class RuntimeIpcProbe:Instrumentation() {
         } catch(t:Throwable) {
             report.putString("result","FAIL:$stage:"+t.javaClass.simpleName+":"+t.message?.take(100));finish(1,report)
         } finally {conn?.let {runCatching {c.unbindService(it)}};thread.quitSafely()}
+    }
+}
+
+/** Seed and verify in separate instrumentation invocations; do not run instrumentation
+ * during the actual fault because Android force-stops the target on instrumentation death.
+ */
+class AuthorityDeathActivity:android.app.Activity() {
+    override fun onCreate(state:Bundle?) {
+        super.onCreate(state)
+        check(packageName=="ru.arvectum.apl.acceptance")
+        check(filesDir.resolve("fault-death-after-mark").isFile)
+        check(filesDir.resolve("death-evidence").isFile)
+        startService(Intent(this,Worker::class.java).setAction("fixture.authority-death"))
+    }
+}
+
+class AuthorityDeathProbe:Instrumentation() {
+    private var phase=""
+    override fun onCreate(arguments:Bundle?) {super.onCreate(arguments);phase=arguments?.getString("phase").orEmpty();start()}
+    override fun onStart() {
+        val c=targetContext;val report=Bundle();var stage="init"
+        try {
+            check(c.packageName=="ru.arvectum.apl.acceptance")
+            val store=SecureProfileStore(c);val catalog=SecureSubscriptionStore(c)
+            val disk=ManagedPreferenceDiskVerifier(c.dataDir.toPath().resolve("shared_prefs/apl_mobile_profiles_v1.xml"))
+            val gate=managedProfileGate(c)
+            if(phase=="seed") {
+                stage="seed"
+                check(store.listProfiles().isEmpty())
+                val profile=ru.arvectum.proxylauncher.model.ProxyProfile("death-anchor","Death fixture","anchor.invalid",8080,ru.arvectum.proxylauncher.model.ProxyType.HTTP,"fixture")
+                store.saveProfile(profile,"fixture-password".toCharArray(),true)
+                store.setPrimaryProfileId(profile.id)
+                catalog.add("https://example.com/authority-death")
+                val baseline=disk.readVerified()
+                check("vpn_process_restart_pending" !in baseline)
+                val evidence=ManagedRecoveryEvidence.create(baseline,baseline+("vpn_process_restart_pending" to true)).seal(key(true))
+                c.filesDir.resolve("death-evidence").writeBytes(evidence)
+                c.filesDir.resolve("fault-death-after-mark").writeText("enabled")
+                report.putString("result","PASS:seed");finish(0,report);return
+            }
+            check(phase=="verify")
+            stage="verify"
+            check(c.filesDir.resolve("death-observer-result").readText()=="PASS")
+            val dead=c.filesDir.resolve("death-attempts").readLines().single().toInt()
+            check(dead!=Process.myPid())
+            val manager=c.getSystemService(android.app.ActivityManager::class.java)
+            val exits=manager.getHistoricalProcessExitReasons(c.packageName,dead,10)
+            check(exits.any {it.pid==dead && it.processName==c.packageName})
+            val raw=disk.readVerified()
+            check(ManagedRecoveryEvidence.open(c.filesDir.resolve("death-evidence").readBytes(),key(false)).classify(raw)==ManagedRecoveryEvidence.State.AFTER)
+            check(store.loadProfile("death-anchor")?.password=="fixture-password")
+            check(store.getPrimaryProfileId()=="death-anchor" && raw["vpn_process_restart_pending"]==true)
+            check(c.filesDir.resolve("fault-death-after-mark").delete())
+            gate.acquire().lease!!.use {check(it.isHeld())}
+            check(store.consumeVpnProcessRestartPending())
+            check(!store.consumeVpnProcessRestartPending())
+            val source=catalog.list().single()
+            val items=listOf(ru.arvectum.proxylauncher.model.ImportedProxy("managed.invalid",8081,ru.arvectum.proxylauncher.model.ProxyType.HTTP,"","","Z managed"))
+            stage="managed_after_death"
+            var failure:Throwable?=null
+            runOnMainSync {
+                try {
+                    val review=checkNotNull(store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,"death-anchor"){true})
+                    check(store.confirmManagedChange(review,catalog,{"death-anchor"},{true},false)==ManagedCrashTransaction.Outcome.APPLIED)
+                } catch(t:Throwable){failure=t}
+            }
+            failure?.let {throw it}
+            check(store.loadProfile("death-anchor")?.password=="fixture-password")
+            report.putString("authority_death_observed","PASS")
+            report.putString("authority_no_replay","PASS")
+            report.putString("authority_durable_after","PASS")
+            report.putString("authority_fresh_review","PASS")
+            report.putString("result","PASS");finish(0,report)
+        } catch(t:Throwable) {
+            report.putString("result","FAIL:$stage:"+t.javaClass.simpleName+":"+t.message?.take(100));finish(1,report)
+        }
     }
 }

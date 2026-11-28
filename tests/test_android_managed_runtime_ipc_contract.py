@@ -38,6 +38,9 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertNotIn('MODE_MULTI_PROCESS',IPC)
     def test_runtime_failure_no_blind_retry(self):
         self.assertIn('throw VpnProfileStoreUnavailable()',IPC)
+        self.assertIn('acquireUnstableContentProviderClient(uri)',IPC)
+        self.assertNotIn('resolver.call(',IPC)
+        self.assertIn('failed.set(true)',IPC)
         self.assertIn('private fun failStorage()',VPN)
         fail=VPN.split('private fun failStorage()',1)[1].split('private fun failStart',1)[0]
         self.assertNotIn('store.',fail)
@@ -58,5 +61,19 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertIn('rows.sumOf {it.name.length}>2_800_000',probe)
         self.assertIn('ipc_capacity_2048',probe)
         self.assertIn('check(disk.matches(baseline))',probe)
+
+    def test_authority_death_fixture_has_independent_observer(self):
+        build=(ANDROID/'tools/managed-acceptance/build.py').read_text()
+        probe=(ANDROID/'tools/managed-acceptance/Probe.kt').read_text()
+        runner=(ANDROID/'tools/managed-acceptance/run-authority-death.py').read_text()
+        self.assertIn('fault-death-after-mark',build)
+        self.assertIn('Process.killProcess(Process.myPid())',build)
+        self.assertIn('fixture-death-observer',probe)
+        self.assertIn('death-observer-result',probe)
+        self.assertIn('authority_no_replay',probe)
+        self.assertIn('getHistoricalProcessExitReasons(c.packageName,dead,10)',probe)
+        self.assertIn('check_target();remove()',runner)
+        self.assertIn("OWNER+'/.AuthorityDeathActivity'",runner)
+        self.assertIn('PASS:seed',runner)
 
 if __name__=='__main__': unittest.main()

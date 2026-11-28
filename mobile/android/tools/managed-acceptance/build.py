@@ -70,6 +70,11 @@ if service_fixture:
                         store.markVpnProcessRestartPending()
                         val fixture=requireNotNull(context)
                         check(fixture.packageName=="ru.arvectum.apl.acceptance")
+                        if(fixture.filesDir.resolve("fault-death-after-mark").exists()) {
+                            fixture.filesDir.resolve("death-attempts").appendText(Process.myPid().toString()+"\\n")
+                            Process.killProcess(Process.myPid())
+                            error("Fixture authority terminated")
+                        }
                         if(fixture.filesDir.resolve("fault-after-mark").exists()) {
                             fixture.filesDir.resolve("fault-attempts").appendText("markRestart\\n")
                             error("Synthetic lost acknowledgement")
@@ -101,6 +106,7 @@ if native is not None:
     ET.SubElement(service,'meta-data',{ns+'name':'android.net.VpnService.SUPPORTS_ALWAYS_ON',ns+'value':'false'})
     ET.SubElement(root,'instrumentation',{ns+'name':'.NativeProbe',ns+'targetPackage':'ru.arvectum.apl.acceptance',ns+'functionalTest':'true'})
     if service_fixture:
+        ET.SubElement(root.find('application'),'activity',{ns+'name':'.AuthorityDeathActivity',ns+'exported':'true'})
         ET.SubElement(root,'instrumentation',{ns+'name':'.NativeServiceProbe',ns+'targetPackage':'ru.arvectum.apl.acceptance',ns+'functionalTest':'true'})
     manifest=out/'NativeManifest.xml';tree.write(manifest,encoding='utf-8',xml_declaration=True)
 run(bt/'aapt2','link','-I',platform,'--manifest',manifest,'--java',generated,'--custom-package','ru.arvectum.proxylauncher','-o',unsigned,*sorted(flats.glob('*.flat')))

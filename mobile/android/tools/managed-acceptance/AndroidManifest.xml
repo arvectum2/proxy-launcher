@@ -16,6 +16,7 @@
         </service>
         <service android:name=".Worker" android:process=":worker" android:exported="false" />
     </application>
+    <instrumentation android:name=".AuthorityDeathProbe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />
     <instrumentation android:name=".RuntimeIpcProbe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />
     <instrumentation android:name=".Probe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />
     <instrumentation android:name=".StoreProbe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />

@@ -105,7 +105,8 @@ class NativeServiceProbe:Instrumentation() {
             val profile=ProxyProfile("fixture-anchor","A local fixture","127.0.0.1",local.localPort,ProxyType.HTTP)
             val source=catalog.add("https://example.com/native-service-fixture")
             val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
-            val fault=phase=="livefault"
+            val reconnect=phase=="reconnect"
+            val fault=phase=="livefault" || reconnect
             val live=phase=="live" || fault
             val auto=phase=="auto" || live
             val rejected=CountDownLatch(1)
@@ -266,8 +267,21 @@ class NativeServiceProbe:Instrumentation() {
                     report.putString("service_uncertain_write_no_retry","PASS")
                     report.putString("service_uncertain_terminal_cleanup","PASS")
                     report.putString("service_uncertain_state_preserved","PASS")
-                    report.putString("result","PASS");finish(0,report);return
-                }
+                    if(!reconnect) {
+                        report.putString("result","PASS");finish(0,report);return
+                    }
+                    stage="explicit_reconnect"
+                    check(c.filesDir.resolve("fault-after-mark").delete())
+                    onMain {c.startForegroundService(Intent(c,service).setAction(ProxyVpnService.ACTION_CONNECT))};started=true
+                    waitUntil("Explicit reconnect did not complete",15000) {
+                        state.get()==ProxyVpnService.STATE_CONNECTED && detail.get().contains(profile.name) &&
+                            manager.runningAppProcesses?.any {it.processName==c.packageName+":vpn" && it.pid!=firstPid}==true
+                    }
+                    check(disk.readVerified()==raw+mapOf("vpn_process_restart_pending" to false,"last_auto_profile_id" to profile.id))
+                    check(c.filesDir.resolve("fault-attempts").readLines()==listOf("markRestart"))
+                    edited=disk.readVerified()
+                    report.putString("service_explicit_reconnect","PASS")
+                } else {
                 stage="live_handoff"
                 waitUntil("Sticky VPN handoff did not complete",45000) {
                     state.get()==ProxyVpnService.STATE_CONNECTED && detail.get().contains(profile.name) &&
@@ -288,6 +302,7 @@ class NativeServiceProbe:Instrumentation() {
                 report.putString("service_live_sticky_handoff","PASS")
                 report.putString("service_live_runtime_preserved","PASS")
                 stage="live_backup_payload"
+                }
             }
             clientRoundtrip()
             report.putString("service_distinct_uid","PASS")
