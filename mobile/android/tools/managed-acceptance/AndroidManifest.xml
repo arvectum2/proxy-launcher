@@ -5,6 +5,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <application android:label="APL disposable acceptance" android:allowBackup="false" android:debuggable="true">
         <activity android:name="ru.arvectum.proxylauncher.MainActivity" android:exported="false" />
+        <provider android:name="ru.arvectum.proxylauncher.storage.VpnProfileStoreProvider"
+            android:authorities="ru.arvectum.apl.acceptance.vpnprofiles" android:exported="false" android:grantUriPermissions="false" />
         <receiver android:name="ru.arvectum.proxylauncher.tunnel.PoolStateRelayReceiver" android:exported="false" />
         <service android:name="ru.arvectum.proxylauncher.tunnel.ProxyVpnService" android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="false" android:foregroundServiceType="specialUse" android:process=":vpn">
@@ -14,6 +16,7 @@
         </service>
         <service android:name=".Worker" android:process=":worker" android:exported="false" />
     </application>
+    <instrumentation android:name=".RuntimeIpcProbe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />
     <instrumentation android:name=".Probe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />
     <instrumentation android:name=".StoreProbe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />
     <instrumentation android:name=".VpnProbe" android:targetPackage="ru.arvectum.apl.acceptance" android:functionalTest="true" />

@@ -47,7 +47,19 @@ if service_fixture:
     source=source.replace(guard,'            check(packageName=="ru.arvectum.apl.acceptance" && resolved.profile.host=="127.0.0.1" && resolved.profile.type==ProxyType.HTTP)\n'+guard)
     guard='    private fun resolveProxySelection(generation: Long): PreparedProxy {'
     assert source.count(guard)==1
-    source=source.replace(guard,guard+'\n        check(!store.isAutoProfileSelection()) { "Auto selection unavailable in bounded local fixture" }')
+    source=source.replace(guard,guard+'\n        check(store.listProfiles().all { it.host=="127.0.0.1" && it.type==ProxyType.HTTP }) { "Local HTTP profiles only" }')
+    # Guard every preflight, including later Auto monitor scans and concurrent profile edits.
+    probe_source=storage.parent/'tunnel/ProxyProtocolProbe.kt'
+    probe_copy=out/'ProxyProtocolProbe.kt'
+    probe=probe_source.read_text()
+    guard='    private fun openTcpSocket(host: String, port: Int): Socket =\n        Socket().apply {'
+    assert probe.count(guard)==1
+    probe=probe.replace(guard,guard+'\n            check(host=="127.0.0.1")')
+    guard='    private fun openTlsSocket(host: String, port: Int): SSLSocket {'
+    assert probe.count(guard)==1
+    probe=probe.replace(guard,guard+'\n        error("TLS unavailable in bounded local fixture")')
+    probe_copy.write_text(probe)
+    tunnel_sources=[p for p in tunnel_sources if p!=probe_source]+[probe_copy]
     copied.write_text(source)
     tunnel_sources=[p for p in tunnel_sources if p!=original]+[copied]
 
@@ -77,7 +89,7 @@ if native is not None:
 run(bt/'aapt2','link','-I',platform,'--manifest',manifest,'--java',generated,'--custom-package','ru.arvectum.proxylauncher','-o',unsigned,*sorted(flats.glob('*.flat')))
 run(jdk/'bin/javac','-source','8','-target','8','-d',java_classes,*sorted(generated.rglob('*.java')))
 run(jdk/'bin/javac','-source','8','-target','8','-d',java_classes,storage.parent.parent.parent.parent/'com/github/shadowsocks/bg/Tun2proxy.java')
-run(jdk/'bin/java','-cp',os.pathsep.join(compiler),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','1.8','-classpath',os.pathsep.join([std,str(platform),str(java_classes)]),'-d',classes,here/'Probe.kt',here/'StoreProbe.kt',here/'VpnProbe.kt',here/'FixtureActivity.kt',here/'DialogProbe.kt',here/'ControllerProbe.kt',*([here/'NativeProbe.kt'] if native is not None else []),*([here/'NativeServiceProbe.kt'] if service_fixture else []),storage.parent/'ui/ManagedSubscriptionController.kt',storage.parent/'ui/ManagedReviewMessages.kt',storage.parent/'ui/ManagedReviewDialogs.kt',*[storage/(name+'.kt') for name in ('ManagedCrashGate','ManagedProfileGateLocation','ManagedVpnProcessLease','ManagedPreferenceDiskVerifier','ManagedRecoveryEvidence','ManagedRecoveryReview','SecureProfileStore','SecureSubscriptionStore','ManagedPreferenceTransaction','ManagedCrashTransaction','ManagedChangeReview','ManagedOwnershipReview','ManagedReviewSession')],*[model/(name+'.kt') for name in ('ProxyProfile','ProxyImport','ProxyBatchImport','ProxySubscriptionImport','ProxyStructuredImport','StructuredJsonReader','SavedSubscriptionCatalog','ManagedSubscriptionRefresh','ManagedRollbackJournal','ProxyPoolState')],routing/'ApplicationExclusionPolicy.kt',routing/'SiteExclusionPolicy.kt',storage/'PoolUiStateStore.kt',*tunnel_sources)
+run(jdk/'bin/java','-cp',os.pathsep.join(compiler),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','1.8','-classpath',os.pathsep.join([std,str(platform),str(java_classes)]),'-d',classes,here/'Probe.kt',here/'StoreProbe.kt',here/'VpnProbe.kt',here/'FixtureActivity.kt',here/'DialogProbe.kt',here/'ControllerProbe.kt',*([here/'NativeProbe.kt'] if native is not None else []),*([here/'NativeServiceProbe.kt'] if service_fixture else []),storage.parent/'ui/ManagedSubscriptionController.kt',storage.parent/'ui/ManagedReviewMessages.kt',storage.parent/'ui/ManagedReviewDialogs.kt',*[storage/(name+'.kt') for name in ('ManagedCrashGate','ManagedProfileGateLocation','ManagedVpnProcessLease','ManagedPreferenceDiskVerifier','ManagedRecoveryEvidence','ManagedRecoveryReview','SecureProfileStore','VpnProfileStore','SecureSubscriptionStore','ManagedPreferenceTransaction','ManagedCrashTransaction','ManagedChangeReview','ManagedOwnershipReview','ManagedReviewSession')],*[model/(name+'.kt') for name in ('ProxyProfile','ProxyImport','ProxyBatchImport','ProxySubscriptionImport','ProxyStructuredImport','StructuredJsonReader','SavedSubscriptionCatalog','ManagedSubscriptionRefresh','ManagedRollbackJournal','ProxyPoolState')],routing/'ApplicationExclusionPolicy.kt',routing/'SiteExclusionPolicy.kt',storage/'PoolUiStateStore.kt',*tunnel_sources)
 run(bt/'d8','--min-api','26','--lib',platform,'--output',out,classes,std,*sorted(java_classes.rglob('*.class')))
 with zipfile.ZipFile(unsigned,'a') as apk:
     for dex in sorted(out.glob('classes*.dex')): apk.write(dex,dex.name)

@@ -29,7 +29,7 @@ data class ResolvedProxyProfile(
 )
 
 class SecureProfileStore(context: Context) {
-    private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val prefs = context.let { requireProfileWriterProcess(it); it.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) }
     private val appContext = context.applicationContext
 
     // Managed mutation is deliberately not reachable from UI until the process and device gate.
@@ -597,6 +597,7 @@ class SecureProfileStore(context: Context) {
 
     fun markRecentlyFailedProfile(id: String, atMs: Long = System.currentTimeMillis()) {
         ordinaryWrite {
+            require(loadProfileMetadata(id) != null && atMs >= 0) { "Invalid failed profile state" }
             check(
                 prefs.edit()
                     .putString(KEY_RECENTLY_FAILED_ID, id)
@@ -612,13 +613,14 @@ class SecureProfileStore(context: Context) {
 
     fun clearRecentlyFailedProfile() {
         ordinaryWrite {
-            prefs.edit().remove(KEY_RECENTLY_FAILED_ID).remove(KEY_RECENTLY_FAILED_AT).commit()
+            check(prefs.edit().remove(KEY_RECENTLY_FAILED_ID).remove(KEY_RECENTLY_FAILED_AT).commit())
         }
     }
 
     fun setLastFailoverAtMs(value: Long) {
         ordinaryWrite {
-            prefs.edit().putLong(KEY_LAST_FAILOVER_AT, value).commit()
+            require(value >= 0)
+            check(prefs.edit().putLong(KEY_LAST_FAILOVER_AT, value).commit())
         }
     }
 
@@ -637,7 +639,7 @@ class SecureProfileStore(context: Context) {
         return ordinaryWrite {
             val pending = prefs.getBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false)
             if (pending) {
-                prefs.edit().putBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false).commit()
+                check(prefs.edit().putBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false).commit())
             }
             return@ordinaryWrite pending
         }
@@ -645,10 +647,9 @@ class SecureProfileStore(context: Context) {
 
     fun clearVpnProcessRestartPending() {
         ordinaryWrite {
-            // Absent and false are equivalent. Do not materialize an absent flag
-            // from :vpn: the default process may retain an older preference cache.
+            // Absent and false are equivalent. Avoid redundant durable writes.
             if (prefs.getBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false)) {
-                prefs.edit().putBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false).commit()
+                check(prefs.edit().putBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false).commit())
             }
         }
     }

@@ -10,7 +10,7 @@ class ManagedVpnParticipantContract(unittest.TestCase):
     def test_same_gate_before_preferences(self):
         self.assertIn('managedProfileGate(appContext)',STORE)
         self.assertIn('noBackupFilesDir.toPath().resolve("managed-profile-gate")',LOCATION)
-        self.assertLess(VPN.index('ManagedVpnProcessLease.enter(managedProfileGate(this))'),VPN.index('store = SecureProfileStore(this)'))
+        self.assertLess(VPN.index('ManagedVpnProcessLease.enter(managedProfileGate(this))'),VPN.index('store = VpnProfileStore(this)'))
         self.assertIn('if (profileGateStatus == ManagedCrashGate.Status.ACQUIRED)',VPN)
     def test_retained_process_and_denied_start(self):
         self.assertIn('internal object ManagedVpnProcessLease',LEASE)

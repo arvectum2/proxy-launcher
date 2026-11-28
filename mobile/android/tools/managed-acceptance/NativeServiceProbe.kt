@@ -23,6 +23,7 @@ class NativeServiceProbe:Instrumentation() {
     override fun onStart() {
         val report=Bundle();var stage="init";var activity:MainActivity?=null;var server:ServerSocket?=null
         var started=false;var failure:Throwable?=null;var receiver:BroadcastReceiver?=null
+        var primaryServer:ServerSocket?=null
         fun onMain(block:()->Unit) {
             var error:Throwable?=null
             runOnMainSync { try { block() } catch(t:Throwable) { error=t } }
@@ -39,7 +40,7 @@ class NativeServiceProbe:Instrumentation() {
                 check(raw["vpn_process_restart_pending"]==false)
                 onMain {
                     val store=SecureProfileStore(c);val catalog=SecureSubscriptionStore(c)
-                    val profile=store.listProfiles().single()
+                    val profile=store.listProfiles().single { it.id=="fixture-anchor" }
                     check(profile.host=="127.0.0.1")
                     val source=catalog.list().single()
                     val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
@@ -102,9 +103,29 @@ class NativeServiceProbe:Instrumentation() {
             val profile=ProxyProfile("fixture-anchor","A local fixture","127.0.0.1",local.localPort,ProxyType.HTTP)
             val source=catalog.add("https://example.com/native-service-fixture")
             val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
+            val auto=phase=="auto"
+            val rejected=CountDownLatch(1)
+            val primary=if(auto) {
+                val unavailable=ServerSocket(0,1,InetAddress.getByName("127.0.0.1"))
+                primaryServer=unavailable;unavailable.soTimeout=15000
+                thread(isDaemon=true,name="local-primary-reject") {
+                    runCatching { unavailable.accept().use { socket ->
+                        socket.soTimeout=5000
+                        val input=socket.getInputStream().bufferedReader()
+                        check(input.readLine().startsWith("CONNECT example.com:443 "))
+                        while(!input.readLine().isNullOrEmpty()) { }
+                        socket.getOutputStream().write("HTTP/1.1 503 Unavailable\r\n\r\n".toByteArray())
+                        socket.getOutputStream().flush();rejected.countDown()
+                    } }
+                }
+                ProxyProfile("fixture-primary","A unavailable primary","127.0.0.1",unavailable.localPort,ProxyType.HTTP)
+            } else profile
             var review:ManagedChangeReview?=null
             onMain {
-                store.saveProfile(profile,null,true);store.setPrimaryProfileId(profile.id);store.setActiveProfile(profile.id)
+                store.saveProfile(profile,null,true)
+                if(auto) store.saveProfile(primary,null,false)
+                store.setPrimaryProfileId(primary.id);store.setActiveProfile(profile.id)
+                if(auto) store.setAutoProfileSelection(true)
                 if(phase=="pending") store.markVpnProcessRestartPending()
                 review=store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
             }
@@ -140,7 +161,17 @@ class NativeServiceProbe:Instrumentation() {
             report.putString("service_connected","PASS")
             stage="lease"
             val before=disk.readVerified()
-            val expected=if(phase=="pending") initial+("vpn_process_restart_pending" to false) else initial
+            val expected=when {
+                phase=="pending" -> initial+("vpn_process_restart_pending" to false)
+                auto -> initial+("last_auto_profile_id" to profile.id)
+                else -> initial
+            }
+            if(auto) {
+                check(rejected.await(3,TimeUnit.SECONDS))
+                check(store.getLastAutoProfileId()==profile.id && store.getPrimaryProfileId()==primary.id)
+                check(detail.get().contains(profile.name))
+                report.putString("service_auto_fallback","PASS")
+            }
             check(before==expected) { "Unexpected profile write during explicit connect" }
             val blocked=gate.acquire();blocked.lease?.close()
             check(blocked.status==ManagedCrashGate.Status.BUSY)
@@ -150,6 +181,11 @@ class NativeServiceProbe:Instrumentation() {
             }
             check(disk.matches(before))
             report.putString("service_managed_lease","PASS")
+            val ordinary=ProxyProfile("fixture-ordinary","Z ordinary","127.0.0.1",8082,ProxyType.HTTP)
+            onMain { store.saveProfile(ordinary,null,false) }
+            val edited=disk.readVerified()
+            check(edited["profile.fixture-ordinary.host"]=="127.0.0.1")
+            report.putString("service_ordinary_write","PASS")
             stage="client"
             val clientPackage="ru.arvectum.apl.acceptance.client"
             val clientUid=c.packageManager.getApplicationInfo(clientPackage,0).uid
@@ -184,16 +220,12 @@ class NativeServiceProbe:Instrumentation() {
             report.putString(if(revoke) "service_system_revoke" else "service_user_stop","PASS")
             stage="lease_release"
             gate.acquire().lease!!.use {check(it.isHeld())}
-            check(disk.matches(expected)) { "Unexpected profile write after explicit stop" }
+            check(disk.matches(edited)) { "Ordinary profile edit lost after VPN stop" }
             onMain {
                 val fresh=SecureProfileStore(c)
                 val next=fresh.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
-                if(phase=="pending") {
-                    check(next==null) { "Stale default-process cache was accepted" }
-                    report.putString("service_cache_mismatch_blocked","PASS")
-                } else {
-                    check(next!=null) { "Fresh review unavailable after VPN exit" };next.cancel()
-                }
+                check(next!=null) { "Review unavailable after VPN exit" };next.cancel()
+                if(phase=="pending") report.putString("service_same_process_review","PASS")
             }
             waitUntil("Missing process exit record"){manager.getHistoricalProcessExitReasons(c.packageName,0,20).any {it.timestamp>=begun && it.processName==c.packageName+":vpn"}}
             val exits=manager.getHistoricalProcessExitReasons(c.packageName,0,20).filter {it.timestamp>=begun && it.processName==c.packageName+":vpn"}
@@ -204,7 +236,7 @@ class NativeServiceProbe:Instrumentation() {
             if(started) runCatching { onMain { targetContext.startService(Intent(targetContext,service).setAction(ProxyVpnService.ACTION_DISCONNECT)) } }
             stateReceiver?.let { runCatching { targetContext.unregisterReceiver(it) } }
             receiver?.let { runCatching { targetContext.unregisterReceiver(it) } }
-            runCatching { server?.close() };activity?.let { runCatching { onMain { it.finish() } } }
+            runCatching { server?.close() };runCatching { primaryServer?.close() };activity?.let { runCatching { onMain { it.finish() } } }
         }
         val error=failure;report.putString("result",if(error==null) "PASS" else "FAIL:$stage:${error.javaClass.simpleName}:${error.message?.take(120)}")
         finish(if(error==null) 0 else 1,report)

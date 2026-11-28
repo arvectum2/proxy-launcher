@@ -1,0 +1,54 @@
+from pathlib import Path
+import re
+import unittest
+import xml.etree.ElementTree as ET
+
+ANDROID=Path(__file__).resolve().parents[1]/'mobile/android'
+BASE=ANDROID/'app/src/main/java/ru/arvectum/proxylauncher'
+IPC=(BASE/'storage/VpnProfileStore.kt').read_text()
+VPN=(BASE/'tunnel/ProxyVpnService.kt').read_text()
+STORE=(BASE/'storage/SecureProfileStore.kt').read_text()
+NS='{http://schemas.android.com/apk/res/android}'
+
+class RuntimeIpcContract(unittest.TestCase):
+    def test_single_authoritative_writer(self):
+        self.assertNotIn('SecureProfileStore(',VPN)
+        self.assertNotIn('getSharedPreferences',VPN)
+        self.assertIn('requireProfileWriterProcess(it); it.getSharedPreferences',STORE)
+        self.assertIn('name == context.packageName',IPC)
+        self.assertLess(VPN.index('ManagedVpnProcessLease.enter'),VPN.index('store = VpnProfileStore(this)'))
+        self.assertIn('synchronized(ManagedOrdinaryWriteGuard.monitor)',IPC)
+        self.assertIn('managedBackend.read() == disk',STORE)
+    def test_closed_same_uid_provider(self):
+        for manifest in (ANDROID/'app/src/main/AndroidManifest.xml',ANDROID/'tools/managed-acceptance/AndroidManifest.xml'):
+            nodes=[p for p in ET.parse(manifest).findall('application/provider') if p.get(NS+'name','').endswith('VpnProfileStoreProvider')]
+            self.assertEqual(len(nodes),1)
+            p=nodes[0]
+            self.assertEqual(p.get(NS+'exported'),'false')
+            self.assertEqual(p.get(NS+'grantUriPermissions'),'false')
+            self.assertIsNone(p.get(NS+'process'))
+            self.assertTrue(p.get(NS+'authorities').endswith('.vpnprofiles'))
+        self.assertIn('Binder.getCallingUid() == Process.myUid()',IPC)
+        self.assertIn('else -> error("Unknown profile IPC method")',IPC)
+        self.assertIn('require(if (needsId)',IPC)
+        self.assertIn('require(if (needsTime)',IPC)
+        self.assertIn('MatrixCursor(PROFILE_COLUMNS',IPC)
+        self.assertNotIn('"password"',re.search(r'private val PROFILE_COLUMNS = (.*)',IPC).group(1))
+        self.assertIn('MAX_REPLY_BYTES',IPC)
+        self.assertNotIn('MODE_MULTI_PROCESS',IPC)
+    def test_runtime_failure_no_blind_retry(self):
+        self.assertIn('throw VpnProfileStoreUnavailable()',IPC)
+        self.assertIn('private fun failStorage()',VPN)
+        fail=VPN.split('private fun failStorage()',1)[1].split('private fun failStart',1)[0]
+        self.assertNotIn('store.',fail)
+        self.assertIn('shutdownEngineSilently()',fail)
+        self.assertIn('terminateVpnProcess()',fail)
+        self.assertIn('require(loadProfileMetadata(id) != null && atMs >= 0)',STORE)
+    def test_actual_fixture_checks_cross_process_state(self):
+        probe=(ANDROID/'tools/managed-acceptance/Probe.kt').read_text()
+        for case in ('ipc_writer_process_guard','ipc_runtime_fields','ipc_ordinary_edit_and_runtime_writes','ipc_managed_commit_after_exit','ipc_protocol_rejects_invalid','ipc_marker_blocks_writer'):
+            self.assertIn(case,probe)
+        self.assertIn('runCatching { SecureProfileStore(this) }.isFailure',probe)
+        self.assertIn('ManagedCrashTransaction.Outcome.APPLIED',probe)
+
+if __name__=='__main__': unittest.main()

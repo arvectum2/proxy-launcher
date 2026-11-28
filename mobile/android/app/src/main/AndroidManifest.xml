@@ -43,6 +43,12 @@
             android:exported="false"
             android:grantUriPermissions="true" />
 
+        <provider
+            android:name=".storage.VpnProfileStoreProvider"
+            android:authorities="${applicationId}.vpnprofiles"
+            android:exported="false"
+            android:grantUriPermissions="false" />
+
         <receiver
             android:name=".tunnel.PoolStateRelayReceiver"
             android:exported="false" />

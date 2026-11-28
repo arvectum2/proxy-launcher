@@ -43,6 +43,39 @@ class Worker:Service() {
                 msg.replyTo.send(Message.obtain(null,1,status.ordinal,Process.myPid()))
             }
             2 -> Process.killProcess(Process.myPid())
+            5,6,7 -> {
+                val success=runCatching {
+                    check(packageName=="ru.arvectum.apl.acceptance")
+                    val remote=VpnProfileStore(this)
+                    when(msg.what) {
+                        5 -> {
+                            check(ManagedVpnProcessLease.enter(managedProfileGate(this))==ManagedCrashGate.Status.ACQUIRED)
+                            check(runCatching { SecureProfileStore(this) }.isFailure)
+                            check(remote.loadProfile("runtime-anchor")?.password=="fixture-password")
+                            check(remote.listProfiles().map { it.id }.toSet()==setOf("runtime-anchor","runtime-secondary"))
+                            remote.setLastAutoProfileId("runtime-secondary")
+                            remote.markRecentlyFailedProfile("runtime-secondary",7L)
+                            remote.setLastFailoverAtMs(8L)
+                            remote.markVpnProcessRestartPending()
+                        }
+                        6 -> {
+                            check(remote.listProfiles().any { it.id=="runtime-ordinary" && it.host=="edited.invalid" })
+                            check(remote.getLastAutoProfileId()=="runtime-secondary" && remote.getRecentlyFailedProfileId()=="runtime-secondary")
+                            check(remote.getRecentlyFailedAtMs()==7L && remote.getLastFailoverAtMs()==8L)
+                            remote.setLastAutoProfileId("runtime-ordinary")
+                            remote.clearRecentlyFailedProfile()
+                            check(remote.consumeVpnProcessRestartPending())
+                            check(!remote.consumeVpnProcessRestartPending())
+                            remote.markRecentlyFailedProfile("runtime-ordinary",11L)
+                            remote.setLastFailoverAtMs(12L)
+                            remote.markVpnProcessRestartPending();remote.clearVpnProcessRestartPending()
+                            check(!remote.consumeVpnProcessRestartPending())
+                        }
+                        7 -> check(runCatching { remote.markVpnProcessRestartPending() }.exceptionOrNull() is VpnProfileStoreUnavailable)
+                    }
+                }.isSuccess
+                msg.replyTo.send(Message.obtain(null,msg.what,if(success)1 else 0,Process.myPid()))
+            }
             3,4 -> {
                 val a=managedProfileGate(this).acquire()
                 crashLease=a.lease
@@ -141,5 +174,100 @@ class Probe:Instrumentation() {
         } catch(t:Throwable) {
             report.putString("result","FAIL:$stage:${t.javaClass.simpleName}:${t.message?.take(160)}");finish(1,report)
         } finally { conn?.let { runCatching { c.unbindService(it) } };thread.quitSafely() }
+    }
+}
+
+/** Separate worker exercises runtime IPC writes and the default-process profile authority. */
+class RuntimeIpcProbe:Instrumentation() {
+    override fun onCreate(arguments:Bundle?) {super.onCreate(arguments);start()}
+    override fun onStart() {
+        val c=targetContext;val report=Bundle();var stage="init"
+        val thread=HandlerThread("runtime-ipc-test").apply {start()}
+        var conn:ServiceConnection?=null
+        fun onMain(block:()->Unit) {
+            var failure:Throwable?=null
+            runOnMainSync {try {block()} catch(t:Throwable){failure=t}}
+            failure?.let {throw it}
+        }
+        fun bind():IBinder {
+            val ready=CountDownLatch(1);var binder:IBinder?=null
+            val connection=object:ServiceConnection {
+                override fun onServiceConnected(n:ComponentName,b:IBinder) {binder=b;ready.countDown()}
+                override fun onServiceDisconnected(n:ComponentName) {}
+            }
+            check(c.bindService(Intent(c,Worker::class.java),connection,Context.BIND_AUTO_CREATE));conn=connection;await(ready)
+            return checkNotNull(binder)
+        }
+        fun request(b:IBinder,op:Int) {
+            val done=CountDownLatch(1);var ok=false
+            val reply=Messenger(Handler(thread.looper){m -> ok=m.arg1==1 && m.arg2!=Process.myPid();done.countDown();true})
+            Messenger(b).send(Message.obtain(null,op).apply {replyTo=reply});await(done);check(ok)
+        }
+        fun kill(b:IBinder) {
+            val dead=CountDownLatch(1);b.linkToDeath({dead.countDown()},0)
+            Messenger(b).send(Message.obtain(null,2));await(dead)
+            conn?.let {c.unbindService(it)};conn=null
+        }
+        try {
+            check(c.packageName=="ru.arvectum.apl.acceptance")
+            val store=SecureProfileStore(c);val catalog=SecureSubscriptionStore(c)
+            val gate=managedProfileGate(c)
+            val disk=ManagedPreferenceDiskVerifier(c.dataDir.toPath().resolve("shared_prefs/apl_mobile_profiles_v1.xml"))
+            val anchor=ru.arvectum.proxylauncher.model.ProxyProfile("runtime-anchor","A anchor","anchor.invalid",8080,
+                ru.arvectum.proxylauncher.model.ProxyType.HTTP,"fixture")
+            val secondary=anchor.copy(id="runtime-secondary",name="B secondary",host="secondary.invalid",username=null)
+            onMain {
+                store.saveProfile(anchor,"fixture-password".toCharArray(),true)
+                store.saveProfile(secondary,null,false);store.setPrimaryProfileId(anchor.id)
+            }
+            stage="first"
+            var worker=bind();request(worker,5)
+            check(gate.acquire().status==ManagedCrashGate.Status.BUSY)
+            check(store.getLastAutoProfileId()==secondary.id && store.getRecentlyFailedProfileId()==secondary.id)
+            check(store.getRecentlyFailedAtMs()==7L && store.getLastFailoverAtMs()==8L)
+            check(disk.readVerified()["vpn_process_restart_pending"]==true)
+            report.putString("ipc_writer_process_guard","PASS")
+            report.putString("ipc_runtime_fields","PASS")
+            stage="concurrent"
+            val ordinary=secondary.copy(id="runtime-ordinary",name="Z ordinary",host="edited.invalid")
+            onMain {store.saveProfile(ordinary,null,false)}
+            request(worker,6)
+            check(store.getLastAutoProfileId()==ordinary.id && store.getRecentlyFailedProfileId()==ordinary.id)
+            check(store.getRecentlyFailedAtMs()==11L && store.getLastFailoverAtMs()==12L)
+            check(disk.readVerified()["vpn_process_restart_pending"]==false)
+            check(store.loadProfile(ordinary.id)?.profile?.host=="edited.invalid")
+            report.putString("ipc_ordinary_edit_and_runtime_writes","PASS")
+            kill(worker)
+            gate.acquire().lease!!.use {check(it.isHeld())}
+            stage="managed"
+            val source=catalog.add("https://example.com/ipc-fixture")
+            val items=listOf(ru.arvectum.proxylauncher.model.ImportedProxy("managed.invalid",8081,
+                ru.arvectum.proxylauncher.model.ProxyType.HTTP,"","","Z managed"))
+            onMain {
+                val review=store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,anchor.id){true}!!
+                check(store.confirmManagedChange(review,catalog,{anchor.id},{true},false)==ManagedCrashTransaction.Outcome.APPLIED)
+            }
+            check(store.getLastAutoProfileId()==ordinary.id && store.getRecentlyFailedProfileId()==ordinary.id)
+            check(store.getPrimaryProfileId()==anchor.id && store.loadProfile(anchor.id)?.password=="fixture-password")
+            check(store.listProfiles().size==4)
+            report.putString("ipc_managed_commit_after_exit","PASS")
+            stage="protocol"
+            val baseline=disk.readVerified()
+            val uri=android.net.Uri.parse("content://"+c.packageName+".vpnprofiles")
+            check(c.contentResolver.call(uri,"unknown",null,null)?.getBoolean("ok")==false)
+            check(c.contentResolver.call(uri,"markRestart","unexpected",null)?.getBoolean("ok")==false)
+            check(c.contentResolver.call(uri,"setFailoverAt",null,Bundle().apply{putString("at","bad")})?.getBoolean("ok")==false)
+            check(runCatching {c.contentResolver.query(uri,null,null,null,null)?.close()}.isFailure)
+            check(disk.matches(baseline))
+            report.putString("ipc_protocol_rejects_invalid","PASS")
+            stage="marker"
+            gate.acquire().lease!!.use {check(it.beginMutation())}
+            worker=bind();request(worker,7);kill(worker)
+            check(!gate.ordinaryWritesAllowed() && disk.matches(baseline))
+            report.putString("ipc_marker_blocks_writer","PASS")
+            report.putString("result","PASS");finish(0,report)
+        } catch(t:Throwable) {
+            report.putString("result","FAIL:$stage:"+t.javaClass.simpleName+":"+t.message?.take(100));finish(1,report)
+        } finally {conn?.let {runCatching {c.unbindService(it)}};thread.quitSafely()}
     }
 }

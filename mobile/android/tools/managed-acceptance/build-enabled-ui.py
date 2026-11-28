@@ -49,7 +49,10 @@ ET.SubElement(root,'uses-sdk',{ns+'minSdkVersion':'26',ns+'targetSdkVersion':'35
 ET.SubElement(root,'instrumentation',{ns+'name':'ru.arvectum.proxylauncher.EnabledUiProbe',ns+'targetPackage':package,ns+'functionalTest':'true'})
 for node in list(root.findall('uses-permission')):
     if node.get(ns+'name')=='android.permission.INTERNET':root.remove(node)
-for node in root.findall('application/provider'):node.set(ns+'authorities',package+'.qrshare')
+for node in root.findall('application/provider'):
+    suffix=node.get(ns+'authorities').rsplit('.',1)[1]
+    assert suffix in ('qrshare','vpnprofiles')
+    node.set(ns+'authorities',package+'.'+suffix)
 tree.write(manifest,encoding='utf-8',xml_declaration=True)
 draw=main/'res/drawable-nodpi';draw.mkdir(exist_ok=True)
 with zipfile.ZipFile(artifact) as z:
