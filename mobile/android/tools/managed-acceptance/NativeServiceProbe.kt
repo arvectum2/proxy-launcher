@@ -1,0 +1,212 @@
+package ru.arvectum.apl.acceptance
+
+import android.app.*
+import android.content.*
+import android.net.*
+import android.os.*
+import android.view.accessibility.AccessibilityNodeInfo
+import ru.arvectum.proxylauncher.MainActivity
+import ru.arvectum.proxylauncher.model.*
+import ru.arvectum.proxylauncher.tunnel.*
+import ru.arvectum.proxylauncher.storage.*
+import java.net.*
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+
+/** Normal Android consent dialog, disposable AVD only. */
+class NativeServiceProbe:Instrumentation() {
+    private var revoke=false
+    private var phase=""
+    override fun onCreate(arguments:Bundle?) { super.onCreate(arguments);phase=arguments?.getString("phase").orEmpty();revoke=phase=="revoke";start() }
+    override fun onStart() {
+        val report=Bundle();var stage="init";var activity:MainActivity?=null;var server:ServerSocket?=null
+        var started=false;var failure:Throwable?=null;var receiver:BroadcastReceiver?=null
+        fun onMain(block:()->Unit) {
+            var error:Throwable?=null
+            runOnMainSync { try { block() } catch(t:Throwable) { error=t } }
+            error?.let { throw it }
+        }
+        val service=ProxyVpnService::class.java
+        var stateReceiver:BroadcastReceiver?=null
+        try {
+            val c=targetContext;check(c.packageName=="ru.arvectum.apl.acceptance")
+            if(phase=="fresh") {
+                stage="fresh"
+                val disk=ManagedPreferenceDiskVerifier(c.dataDir.toPath().resolve("shared_prefs/apl_mobile_profiles_v1.xml"))
+                val raw=disk.readVerified()
+                check(raw["vpn_process_restart_pending"]==false)
+                onMain {
+                    val store=SecureProfileStore(c);val catalog=SecureSubscriptionStore(c)
+                    val profile=store.listProfiles().single()
+                    check(profile.host=="127.0.0.1")
+                    val source=catalog.list().single()
+                    val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
+                    val next=store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
+                    check(next!=null) { "Review unavailable in restarted default process" };next.cancel()
+                }
+                check(disk.matches(raw))
+                report.putString("service_cache_restart","PASS")
+                report.putString("result","PASS");finish(0,report);return
+            }
+            stage="jni"
+            Class.forName("com.github.shadowsocks.bg.Tun2proxy",true,c.classLoader)
+            report.putString("service_jni_load","PASS")
+            val a=startActivitySync(Intent(c,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+            activity=a;waitForIdleSync()
+            stage="consent"
+            val permission=VpnService.prepare(a) ?: error("Fresh fixture must start without VPN consent")
+            onMain { a.startActivityForResult(permission,923) }
+            fun button(node:AccessibilityNodeInfo?):AccessibilityNodeInfo? {
+                if(node==null) return null
+                if(node.packageName?.toString()=="com.android.vpndialogs" && node.viewIdResourceName=="android:id/button1") return node
+                for(i in 0 until node.childCount) button(node.getChild(i))?.let{return it}
+                return null
+            }
+            fun acceptConsent() {
+                val deadline=SystemClock.elapsedRealtime()+8000
+                var clicked=false
+                while(!clicked && SystemClock.elapsedRealtime()<deadline) {
+                    val node=button(uiAutomation.rootInActiveWindow)
+                    if(node!=null) clicked=node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if(!clicked) Thread.sleep(100)
+                }
+                check(clicked) { "Expected Android VPN consent dialog not found" }
+            }
+            acceptConsent()
+            val consentDeadline=SystemClock.elapsedRealtime()+8000
+            while(VpnService.prepare(a)!=null && SystemClock.elapsedRealtime()<consentDeadline) Thread.sleep(100)
+            check(VpnService.prepare(a)==null);report.putString("service_consent","PASS")
+            stage="loopback_proxy"
+            val local=ServerSocket(0,2,InetAddress.getByName("127.0.0.1"));server=local;local.soTimeout=18000
+            val proxyError=AtomicReference<String?>();val proxyDone=CountDownLatch(1)
+            thread(isDaemon=true,name="synthetic-loopback-proxy") {
+                try { for(expected in listOf("CONNECT example.com:443 ","CONNECT 192.0.2.17:18080 ")) local.accept().use { socket ->
+                    socket.soTimeout=8000;val input=socket.getInputStream().buffered();val output=socket.getOutputStream()
+                    val headers=java.io.ByteArrayOutputStream();var end=false
+                    while(headers.size()<4096) {
+                        val byte=input.read();check(byte>=0);headers.write(byte)
+                        if(headers.size()>=4 && headers.toString("US-ASCII").endsWith("\r\n\r\n")) { end=true;break }
+                    }
+                    check(end && headers.toString("US-ASCII").startsWith(expected))
+                    output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray());output.flush()
+                    if(expected.startsWith("CONNECT 192.")) {
+                        check(input.readNBytes(9).contentEquals("APL-PROBE".toByteArray()))
+                        output.write("APL-REPLY".toByteArray());output.flush()
+                    }
+                } } catch(t:Throwable) { proxyError.set(t.javaClass.simpleName+":"+t.message?.take(80)) }
+                finally { proxyDone.countDown() }
+            }
+            val store=SecureProfileStore(c);val catalog=SecureSubscriptionStore(c)
+            val profile=ProxyProfile("fixture-anchor","A local fixture","127.0.0.1",local.localPort,ProxyType.HTTP)
+            val source=catalog.add("https://example.com/native-service-fixture")
+            val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
+            var review:ManagedChangeReview?=null
+            onMain {
+                store.saveProfile(profile,null,true);store.setPrimaryProfileId(profile.id);store.setActiveProfile(profile.id)
+                if(phase=="pending") store.markVpnProcessRestartPending()
+                review=store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
+            }
+            check(review!=null)
+            val gate=managedProfileGate(c)
+            val manager=c.getSystemService(ActivityManager::class.java)
+            val notifications=c.getSystemService(NotificationManager::class.java)
+            val ui=PoolUiStateStore(c)
+            val state=AtomicReference("");val detail=AtomicReference("")
+            val begun=System.currentTimeMillis()
+            fun waitUntil(label:String,condition:()->Boolean) {
+                val deadline=SystemClock.elapsedRealtime()+12000
+                while(!condition() && SystemClock.elapsedRealtime()<deadline) Thread.sleep(100)
+                check(condition()){label}
+            }
+            val sr=object:BroadcastReceiver() {
+                override fun onReceive(context:Context,intent:Intent) {
+                    detail.set(intent.getStringExtra(ProxyVpnService.EXTRA_DETAIL).orEmpty())
+                    state.set(intent.getStringExtra(ProxyVpnService.EXTRA_STATE).orEmpty())
+                }
+            }
+            stateReceiver=sr
+            c.registerReceiver(sr,IntentFilter(ProxyVpnService.ACTION_STATE),Context.RECEIVER_NOT_EXPORTED)
+            val disk=ManagedPreferenceDiskVerifier(c.dataDir.toPath().resolve("shared_prefs/apl_mobile_profiles_v1.xml"))
+            val initial=disk.readVerified()
+            if(phase=="pending") check(initial["vpn_process_restart_pending"]==true)
+            else check("vpn_process_restart_pending" !in initial)
+            stage="connect"
+            onMain { c.startForegroundService(Intent(c,service).setAction(ProxyVpnService.ACTION_CONNECT)) };started=true
+            waitUntil("Service connect timeout"){state.get()==ProxyVpnService.STATE_CONNECTED || state.get()==ProxyVpnService.STATE_ERROR}
+            check(state.get()==ProxyVpnService.STATE_CONNECTED){detail.get()}
+            waitUntil("Relay did not report CONNECTED"){ui.getTunnelState("")==ProxyVpnService.STATE_CONNECTED}
+            report.putString("service_connected","PASS")
+            stage="lease"
+            val before=disk.readVerified()
+            val expected=if(phase=="pending") initial+("vpn_process_restart_pending" to false) else initial
+            check(before==expected) { "Unexpected profile write during explicit connect" }
+            val blocked=gate.acquire();blocked.lease?.close()
+            check(blocked.status==ManagedCrashGate.Status.BUSY)
+            onMain {
+                check(store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}==null)
+                check(store.confirmManagedChange(review!!,catalog,{profile.id},{true},true)==ManagedCrashTransaction.Outcome.STALE)
+            }
+            check(disk.matches(before))
+            report.putString("service_managed_lease","PASS")
+            stage="client"
+            val clientPackage="ru.arvectum.apl.acceptance.client"
+            val clientUid=c.packageManager.getApplicationInfo(clientPackage,0).uid
+            check(clientUid!=android.os.Process.myUid())
+            val received=CountDownLatch(1);val clientResult=AtomicReference<String?>()
+            val r=object:BroadcastReceiver() {
+                override fun onReceive(context:Context,intent:Intent) {
+                    if(intent.getIntExtra("uid",-1)==clientUid) {
+                        clientResult.set(intent.getStringExtra("result"));received.countDown()
+                    }
+                }
+            }
+            receiver=r
+            c.registerReceiver(r,IntentFilter(c.packageName+".CLIENT_RESULT"),c.packageName+".FIXTURE",null,Context.RECEIVER_EXPORTED)
+            onMain { a.startActivity(Intent().setClassName(clientPackage,clientPackage+".NativeClient").putExtra("revoke",revoke)) }
+            check(received.await(25,TimeUnit.SECONDS)) { "Client result timed out" }
+            check(clientResult.get()=="PASS") { clientResult.get().orEmpty() }
+            report.putString("service_distinct_uid","PASS")
+            check(proxyDone.await(3,TimeUnit.SECONDS));check(proxyError.get()==null){proxyError.get().orEmpty()}
+            report.putString("service_loopback_payload","PASS")
+            stage=if(revoke) "takeover" else "stop"
+            if(revoke) acceptConsent()
+            else onMain { c.startService(Intent(c,service).setAction(ProxyVpnService.ACTION_DISCONNECT)) }
+            waitUntil("No terminal state"){state.get()==ProxyVpnService.STATE_DISCONNECTED}
+            if(revoke) check(detail.get()=="VPN отключён Android")
+            waitUntil("Relay terminal state missing"){ui.getTunnelState("")==ProxyVpnService.STATE_DISCONNECTED}
+            waitUntil("VPN process or notification still present"){
+                manager.runningAppProcesses?.none {it.processName==c.packageName+":vpn"}==true &&
+                    notifications.activeNotifications.none {it.id==1001}
+            }
+            started=false
+            report.putString(if(revoke) "service_system_revoke" else "service_user_stop","PASS")
+            stage="lease_release"
+            gate.acquire().lease!!.use {check(it.isHeld())}
+            check(disk.matches(expected)) { "Unexpected profile write after explicit stop" }
+            onMain {
+                val fresh=SecureProfileStore(c)
+                val next=fresh.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
+                if(phase=="pending") {
+                    check(next==null) { "Stale default-process cache was accepted" }
+                    report.putString("service_cache_mismatch_blocked","PASS")
+                } else {
+                    check(next!=null) { "Fresh review unavailable after VPN exit" };next.cancel()
+                }
+            }
+            waitUntil("Missing process exit record"){manager.getHistoricalProcessExitReasons(c.packageName,0,20).any {it.timestamp>=begun && it.processName==c.packageName+":vpn"}}
+            val exits=manager.getHistoricalProcessExitReasons(c.packageName,0,20).filter {it.timestamp>=begun && it.processName==c.packageName+":vpn"}
+            check(exits.none {it.reason in setOf(ApplicationExitInfo.REASON_CRASH,ApplicationExitInfo.REASON_CRASH_NATIVE,ApplicationExitInfo.REASON_ANR)})
+            report.putString("service_lease_release","PASS")
+        } catch(t:Throwable) { failure=t }
+        finally {
+            if(started) runCatching { onMain { targetContext.startService(Intent(targetContext,service).setAction(ProxyVpnService.ACTION_DISCONNECT)) } }
+            stateReceiver?.let { runCatching { targetContext.unregisterReceiver(it) } }
+            receiver?.let { runCatching { targetContext.unregisterReceiver(it) } }
+            runCatching { server?.close() };activity?.let { runCatching { onMain { it.finish() } } }
+        }
+        val error=failure;report.putString("result",if(error==null) "PASS" else "FAIL:$stage:${error.javaClass.simpleName}:${error.message?.take(120)}")
+        finish(if(error==null) 0 else 1,report)
+    }
+}

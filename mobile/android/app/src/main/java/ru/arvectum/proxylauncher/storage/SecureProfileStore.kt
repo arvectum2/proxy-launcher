@@ -645,7 +645,11 @@ class SecureProfileStore(context: Context) {
 
     fun clearVpnProcessRestartPending() {
         ordinaryWrite {
-            prefs.edit().putBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false).commit()
+            // Absent and false are equivalent. Do not materialize an absent flag
+            // from :vpn: the default process may retain an older preference cache.
+            if (prefs.getBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false)) {
+                prefs.edit().putBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false).commit()
+            }
         }
     }
 

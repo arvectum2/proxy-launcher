@@ -9,9 +9,11 @@ here=Path(__file__).resolve().parent
 out=Path(sys.argv[1]).resolve(); out.mkdir(parents=True,exist_ok=True)
 assert not any(out.iterdir()), 'Use an empty disposable output directory'
 # Optional native fixture only: explicitly provided, digest-verified CI artifact.
-assert len(sys.argv) in (2,4), 'build.py OUT [CI_PRIVATE_APK SHA256]'
+assert len(sys.argv) in (2,4,5), 'build.py OUT [CI_PRIVATE_APK SHA256 [--service]]'
+service_fixture=len(sys.argv)==5
+assert not service_fixture or sys.argv[4]=='--service'
 native=None
-if len(sys.argv)==4:
+if len(sys.argv)>=4:
     source=Path(sys.argv[2]);assert hashlib.sha256(source.read_bytes()).hexdigest()==sys.argv[3]
     with zipfile.ZipFile(source) as archive:
         native=archive.read('lib/arm64-v8a/libtun2proxy.so')
@@ -27,6 +29,28 @@ def run(*args): subprocess.run(list(map(str,args)),check=True,env=env)
 storage=here.parents[1]/'app/src/main/java/ru/arvectum/proxylauncher/storage'
 model=storage.parent/'model'
 routing=storage.parent/'routing'
+tunnel_sources=sorted((storage.parent/'tunnel').glob('*.kt'))
+if service_fixture:
+    # Only copied service is bounded to one client and one documentation IP.
+    original=storage.parent/'tunnel/ProxyVpnService.kt'
+    copied=out/'ProxyVpnService.kt'
+    source=original.read_text()
+    start=source.index('            applySiteExclusionRoutes(builder, prepared.siteExclusions)')
+    end=source.index('            builder.establish()',start)
+    source=source[:start]+"""            check(packageName=="ru.arvectum.apl.acceptance")
+            check(selectedProfile.host=="127.0.0.1" && selectedProfile.type==ProxyType.HTTP)
+            builder.addRoute("192.0.2.17",32)
+            builder.addAllowedApplication("ru.arvectum.apl.acceptance.client")
+"""+source[end:]
+    guard='            publishHealth(resolved.profile.id, ProxyHealthStatus.CHECKING, null)'
+    assert source.count(guard)==1
+    source=source.replace(guard,'            check(packageName=="ru.arvectum.apl.acceptance" && resolved.profile.host=="127.0.0.1" && resolved.profile.type==ProxyType.HTTP)\n'+guard)
+    guard='    private fun resolveProxySelection(generation: Long): PreparedProxy {'
+    assert source.count(guard)==1
+    source=source.replace(guard,guard+'\n        check(!store.isAutoProfileSelection()) { "Auto selection unavailable in bounded local fixture" }')
+    copied.write_text(source)
+    tunnel_sources=[p for p in tunnel_sources if p!=original]+[copied]
+
 classes=out/'probe.jar'
 java_classes=out/'java';java_classes.mkdir()
 unsigned=out/'unsigned.apk';aligned=out/'aligned.apk';signed=out/'acceptance.apk'
@@ -47,11 +71,13 @@ if native is not None:
     intent=ET.SubElement(service,'intent-filter');ET.SubElement(intent,'action',{ns+'name':'android.net.VpnService'})
     ET.SubElement(service,'meta-data',{ns+'name':'android.net.VpnService.SUPPORTS_ALWAYS_ON',ns+'value':'false'})
     ET.SubElement(root,'instrumentation',{ns+'name':'.NativeProbe',ns+'targetPackage':'ru.arvectum.apl.acceptance',ns+'functionalTest':'true'})
+    if service_fixture:
+        ET.SubElement(root,'instrumentation',{ns+'name':'.NativeServiceProbe',ns+'targetPackage':'ru.arvectum.apl.acceptance',ns+'functionalTest':'true'})
     manifest=out/'NativeManifest.xml';tree.write(manifest,encoding='utf-8',xml_declaration=True)
 run(bt/'aapt2','link','-I',platform,'--manifest',manifest,'--java',generated,'--custom-package','ru.arvectum.proxylauncher','-o',unsigned,*sorted(flats.glob('*.flat')))
 run(jdk/'bin/javac','-source','8','-target','8','-d',java_classes,*sorted(generated.rglob('*.java')))
 run(jdk/'bin/javac','-source','8','-target','8','-d',java_classes,storage.parent.parent.parent.parent/'com/github/shadowsocks/bg/Tun2proxy.java')
-run(jdk/'bin/java','-cp',os.pathsep.join(compiler),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','1.8','-classpath',os.pathsep.join([std,str(platform),str(java_classes)]),'-d',classes,here/'Probe.kt',here/'StoreProbe.kt',here/'VpnProbe.kt',here/'FixtureActivity.kt',here/'DialogProbe.kt',here/'ControllerProbe.kt',*([here/'NativeProbe.kt'] if native is not None else []),storage.parent/'ui/ManagedSubscriptionController.kt',storage.parent/'ui/ManagedReviewMessages.kt',storage.parent/'ui/ManagedReviewDialogs.kt',*[storage/(name+'.kt') for name in ('ManagedCrashGate','ManagedProfileGateLocation','ManagedVpnProcessLease','ManagedPreferenceDiskVerifier','ManagedRecoveryEvidence','ManagedRecoveryReview','SecureProfileStore','SecureSubscriptionStore','ManagedPreferenceTransaction','ManagedCrashTransaction','ManagedChangeReview','ManagedOwnershipReview','ManagedReviewSession')],*[model/(name+'.kt') for name in ('ProxyProfile','ProxyImport','ProxyBatchImport','ProxySubscriptionImport','ProxyStructuredImport','StructuredJsonReader','SavedSubscriptionCatalog','ManagedSubscriptionRefresh','ManagedRollbackJournal','ProxyPoolState')],routing/'ApplicationExclusionPolicy.kt',routing/'SiteExclusionPolicy.kt',storage/'PoolUiStateStore.kt',*sorted((storage.parent/'tunnel').glob('*.kt')))
+run(jdk/'bin/java','-cp',os.pathsep.join(compiler),'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler','-no-stdlib','-no-reflect','-jvm-target','1.8','-classpath',os.pathsep.join([std,str(platform),str(java_classes)]),'-d',classes,here/'Probe.kt',here/'StoreProbe.kt',here/'VpnProbe.kt',here/'FixtureActivity.kt',here/'DialogProbe.kt',here/'ControllerProbe.kt',*([here/'NativeProbe.kt'] if native is not None else []),*([here/'NativeServiceProbe.kt'] if service_fixture else []),storage.parent/'ui/ManagedSubscriptionController.kt',storage.parent/'ui/ManagedReviewMessages.kt',storage.parent/'ui/ManagedReviewDialogs.kt',*[storage/(name+'.kt') for name in ('ManagedCrashGate','ManagedProfileGateLocation','ManagedVpnProcessLease','ManagedPreferenceDiskVerifier','ManagedRecoveryEvidence','ManagedRecoveryReview','SecureProfileStore','SecureSubscriptionStore','ManagedPreferenceTransaction','ManagedCrashTransaction','ManagedChangeReview','ManagedOwnershipReview','ManagedReviewSession')],*[model/(name+'.kt') for name in ('ProxyProfile','ProxyImport','ProxyBatchImport','ProxySubscriptionImport','ProxyStructuredImport','StructuredJsonReader','SavedSubscriptionCatalog','ManagedSubscriptionRefresh','ManagedRollbackJournal','ProxyPoolState')],routing/'ApplicationExclusionPolicy.kt',routing/'SiteExclusionPolicy.kt',storage/'PoolUiStateStore.kt',*tunnel_sources)
 run(bt/'d8','--min-api','26','--lib',platform,'--output',out,classes,std,*sorted(java_classes.rglob('*.class')))
 with zipfile.ZipFile(unsigned,'a') as apk:
     for dex in sorted(out.glob('classes*.dex')): apk.write(dex,dex.name)
