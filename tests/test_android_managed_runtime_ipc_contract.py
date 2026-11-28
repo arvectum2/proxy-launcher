@@ -74,6 +74,7 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertIn('Process.killProcess(Process.myPid())',build)
         self.assertIn('fixture-death-observer',probe)
         self.assertIn('death-observer-result',probe)
+        self.assertIn('death-launch-once',probe)
         self.assertIn('authority_no_replay',probe)
         self.assertIn('getHistoricalProcessExitReasons(c.packageName,dead,10)',probe)
         self.assertIn('check_target();remove()',runner)

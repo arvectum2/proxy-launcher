@@ -354,6 +354,12 @@ class AuthorityDeathActivity:android.app.Activity() {
         check(packageName=="ru.arvectum.apl.acceptance")
         check(filesDir.resolve("fault-death-after-mark").isFile)
         check(filesDir.resolve("death-evidence").isFile)
+        // Android may recreate this activity after the deliberate authority death.
+        // Its restoration must never start a new observer/induce a second write.
+        if (!filesDir.resolve("death-launch-once").createNewFile()) {
+            finishAndRemoveTask()
+            return
+        }
         startService(Intent(this,Worker::class.java).setAction("fixture.authority-death"))
     }
 }
