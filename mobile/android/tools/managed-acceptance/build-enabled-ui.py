@@ -36,12 +36,17 @@ activity.write_text(s.replace('val items = fetch.load()', '''val items = try {
                     val password = if(count == 1) "first-fixture" else "second-fixture"
                     ru.arvectum.proxylauncher.model.ProxySubscriptionImport.decode(
                         "http://fixture:$password@managed.invalid:8081".toByteArray())
+                } else if (managedRequest?.url == "https://example.com/apl-owned-fixture") {
+                    ru.arvectum.proxylauncher.model.ProxySubscriptionImport.decode(
+                        "http://fixture:edit-fixture@edit.invalid:8181\\nhttp://fixture:delete-fixture@delete.invalid:8182".toByteArray())
                 } else null
             } catch (_:Exception) { null }'''))
+shutil.copyfile(here/'EnabledUiProbe.kt',base/'EnabledUiProbe.kt')
 (base/'FixturePayload.kt').write_text('package ru.arvectum.proxylauncher\ninternal object FixturePayload { val next=java.util.concurrent.atomic.AtomicInteger() }\n')
 manifest=main/'AndroidManifest.xml';ns='{http://schemas.android.com/apk/res/android}'
 ET.register_namespace('android',ns[1:-1]);tree=ET.parse(manifest);root=tree.getroot();root.set('package','ru.arvectum.proxylauncher')
 ET.SubElement(root,'uses-sdk',{ns+'minSdkVersion':'26',ns+'targetSdkVersion':'35'})
+ET.SubElement(root,'instrumentation',{ns+'name':'ru.arvectum.proxylauncher.EnabledUiProbe',ns+'targetPackage':package,ns+'functionalTest':'true'})
 for node in list(root.findall('uses-permission')):
     if node.get(ns+'name')=='android.permission.INTERNET':root.remove(node)
 for node in root.findall('application/provider'):node.set(ns+'authorities',package+'.qrshare')

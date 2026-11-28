@@ -27,4 +27,21 @@ class ManagedEnabledUiFixtureContract(unittest.TestCase):
         self.assertIn("node('CONFIRM').get('enabled')=='false'",smoke)
         self.assertNotIn('appops',smoke)
 
+    def test_extended_fixture_uses_only_synthetic_data_and_real_recovery_evidence(self):
+        build=(FIX/'build-enabled-ui.py').read_text()
+        probe=(FIX/'EnabledUiProbe.kt').read_text()
+        smoke=(FIX/'run-owned-ui.py').read_text()
+        self.assertIn('https://example.com/apl-owned-fixture',build)
+        self.assertIn("shutil.copyfile(here/'EnabledUiProbe.kt',base/'EnabledUiProbe.kt')",build)
+        self.assertIn('c.packageName=="ru.arvectum.proxylauncher.acceptanceui"',probe)
+        self.assertIn('c.checkSelfPermission("android.permission.INTERNET")!=',probe)
+        self.assertIn('ManagedRecoveryEvidence.create(baseline,baseline+',probe)
+        self.assertIn('ManagedRecoveryEvidence.State.BEFORE',probe)
+        self.assertIn('ManagedRecoveryEvidence.State.UNKNOWN',probe)
+        self.assertIn('check(!gate.ordinaryWritesAllowed())',probe)
+        self.assertIn("probe('verify-unknown')",smoke)
+        self.assertIn("assert not visible('CONFIRM')",smoke)
+        self.assertIn("cmd('shell','am','force-stop',PACKAGE)",smoke)
+        self.assertNotIn('appops',smoke)
+
 if __name__=='__main__': unittest.main()
