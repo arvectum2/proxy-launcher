@@ -184,6 +184,16 @@ def _cmd_start():
         print("upstream proxy is not configured")
         return 2
 
+    # Existing/ambiguous listener state must be checked before restoring old
+    # routing or allocating a new engine. Never adopt an unverified PAC owner.
+    if core.is_running():
+        core._log("already running, enabling system proxy")
+        return 0 if core.enable_system_proxy() else 1
+    if core.is_windows() and core.proxy_listener_active():
+        core._log("start refused: compatible PAC has no verified process identity")
+        print("proxy listener is active but ownership is unverified")
+        return 1
+
     exclusions = ()
     if core.is_windows():
         try:
@@ -204,10 +214,6 @@ def _cmd_start():
                 print("Windows application exclusions are not live-enabled")
                 return 1
 
-    if core.is_running():
-        core._log("already running, enabling system proxy")
-        return 0 if core.enable_system_proxy() else 1
-
     proxy = core.ProxyCore(settings)
     ok, message = proxy.start()
     if not ok:
@@ -215,7 +221,13 @@ def _cmd_start():
         print(message)
         return 1
 
-    core._write_pid()
+    pid_written = core._write_pid()
+    if core.is_windows() and not pid_written:
+        # A running Windows proxy must never lack a durable ownership record.
+        proxy.stop()
+        core._remove_pid(os.getpid())
+        print("proxy startup refused: process identity could not be persisted")
+        return 1
     routing_controller = None
     if exclusions:
         try:

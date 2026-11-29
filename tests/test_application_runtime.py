@@ -85,6 +85,9 @@ class ApplicationRuntimeTests(unittest.TestCase):
         proxy.start.return_value = (True, "OK")
         with mock.patch.object(core, "load_settings", return_value=settings), \
              mock.patch.object(core, "is_running", return_value=False), \
+             mock.patch.object(core, "proxy_listener_active", return_value=False), \
+             mock.patch.object(core, "load_application_exclusions", return_value=()), \
+             mock.patch.object(application_runtime, "_restore_windows_application_routing", return_value=True), \
              mock.patch.object(core, "ProxyCore", return_value=proxy), \
              mock.patch.object(core, "_write_pid") as write_pid, \
              mock.patch.object(core, "enable_system_proxy", return_value=False), \
@@ -105,6 +108,9 @@ class ApplicationRuntimeTests(unittest.TestCase):
         with mock.patch.object(application_runtime.sys, "platform", "linux"), \
              mock.patch.object(core, "load_settings", return_value=settings), \
              mock.patch.object(core, "is_running", return_value=False), \
+             mock.patch.object(core, "proxy_listener_active", return_value=False), \
+             mock.patch.object(core, "load_application_exclusions", return_value=()), \
+             mock.patch.object(application_runtime, "_restore_windows_application_routing", return_value=True), \
              mock.patch.object(core, "ProxyCore", return_value=proxy), \
              mock.patch.object(core, "_write_pid") as write_pid, \
              mock.patch.object(core, "enable_system_proxy", return_value=True), \
@@ -115,6 +121,56 @@ class ApplicationRuntimeTests(unittest.TestCase):
         stop_event.wait.assert_called_once_with(3600)
         proxy.stop.assert_called_once_with()
         remove_pid.assert_called_once_with(application_runtime.os.getpid())
+
+    def test_windows_start_refuses_unverified_listener_before_routing_mutation(self):
+        settings = dict(core.DEFAULT_SETTINGS, upstream=[{"host": "fixture.invalid"}])
+        with mock.patch.object(core, "load_settings", return_value=settings), \
+             mock.patch.object(core, "is_windows", return_value=True), \
+             mock.patch.object(core, "is_running", return_value=False), \
+             mock.patch.object(core, "proxy_listener_active", return_value=True), \
+             mock.patch.object(application_runtime, "_restore_windows_application_routing") as restore, \
+             mock.patch.object(core, "ProxyCore") as proxy, \
+             mock.patch.object(core, "enable_system_proxy") as enable, \
+             mock.patch.object(core, "_log"), mock.patch("builtins.print"):
+            self.assertEqual(core._cmd_start(), 1)
+        restore.assert_not_called()
+        proxy.assert_not_called()
+        enable.assert_not_called()
+
+    def test_windows_existing_owned_session_does_not_restore_active_routing(self):
+        settings = dict(core.DEFAULT_SETTINGS, upstream=[{"host": "fixture.invalid"}])
+        with mock.patch.object(core, "load_settings", return_value=settings), \
+             mock.patch.object(core, "is_windows", return_value=True), \
+             mock.patch.object(core, "is_running", return_value=True), \
+             mock.patch.object(application_runtime, "_restore_windows_application_routing") as restore, \
+             mock.patch.object(core, "ProxyCore") as proxy, \
+             mock.patch.object(core, "enable_system_proxy", return_value=True), \
+             mock.patch.object(core, "_log"), mock.patch("builtins.print"):
+            self.assertEqual(core._cmd_start(), 0)
+        restore.assert_not_called()
+        proxy.assert_not_called()
+
+    def test_windows_start_stops_new_engine_when_pid_persistence_fails(self):
+        settings = dict(core.DEFAULT_SETTINGS, upstream=[{"host": "fixture.invalid"}])
+        proxy = mock.Mock()
+        proxy.start.return_value = (True, "OK")
+        with mock.patch.object(core, "load_settings", return_value=settings), \
+             mock.patch.object(core, "is_windows", return_value=True), \
+             mock.patch.object(core, "is_running", return_value=False), \
+             mock.patch.object(core, "proxy_listener_active", return_value=False), \
+             mock.patch.object(core, "load_application_exclusions", return_value=()), \
+             mock.patch.object(application_runtime, "_restore_windows_application_routing", return_value=True), \
+             mock.patch.object(core, "ProxyCore", return_value=proxy), \
+             mock.patch.object(core, "_write_pid", return_value=False), \
+             mock.patch.object(core, "_remove_pid") as remove, \
+             mock.patch.object(core, "enable_system_proxy") as enable, \
+             mock.patch.object(application_runtime, "_activate_windows_application_routing") as activate, \
+             mock.patch("builtins.print"):
+            self.assertEqual(core._cmd_start(), 1)
+        proxy.stop.assert_called_once_with()
+        remove.assert_called_once_with(application_runtime.os.getpid())
+        enable.assert_not_called()
+        activate.assert_not_called()
 
     def test_non_macos_proxy_loop_keeps_historical_wait_contract(self):
         stop_event = mock.Mock()
