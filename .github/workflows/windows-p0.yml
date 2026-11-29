@@ -18,6 +18,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - uses: actions/setup-python@v5
         with:
@@ -60,6 +62,59 @@ jobs:
           if ([int]$doctorJson.exit_code -ne $doctor.ExitCode) { throw 'Packaged Doctor exit_code mismatch' }
           Remove-Item -LiteralPath $doctorReport -Force
           Write-Host "Packaged Doctor smoke PASS; status=$($doctorJson.overall); exit=$($doctor.ExitCode)"
+
+      # The release workflow consumes this ZIP, not the installer job ZIP.
+      - name: Build exact production WinDivert stack bundle
+        shell: pwsh
+        run: ./tools/build_windows_windivert_stack_bundle.ps1 -OutputDirectory 'out/windows-windivert-stack'
+
+      - name: Embed production WinDivert bootstrap into canonical portable
+        shell: pwsh
+        run: |
+          ./tools/package_windows_portable_windivert.ps1 -PortableZip '${{ steps.clean_build.outputs.zip_path }}' -BuildResultPath 'out/build-result.json' -WinDivertStackBundle 'out/windows-windivert-stack'
+
+      - name: Verify exact promoted portable before upload
+        shell: pwsh
+        run: |
+          $zip = '${{ steps.clean_build.outputs.zip_path }}'
+          $build = Get-Content 'out/build-result.json' -Raw -Encoding UTF8 | ConvertFrom-Json
+          if ($build.source_commit -cne (git rev-parse HEAD).Trim() -or -not $build.windivert_stack_enabled) {
+            throw 'Portable is not bound to the exact production WinDivert build.'
+          }
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant() -cne $build.zip_sha256) {
+            throw 'Promoted portable digest mismatch.'
+          }
+          $verify = Join-Path $env:RUNNER_TEMP ('apl-final-portable-' + [guid]::NewGuid().ToString('N'))
+          try {
+            Expand-Archive -LiteralPath $zip -DestinationPath $verify
+            $manifest = Get-Content (Join-Path $verify 'build_manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($manifest.source_commit -cne $build.source_commit -or -not $manifest.windivert_stack_enabled) {
+              throw 'Portable archive manifest mismatch.'
+            }
+            foreach ($entry in @{
+              'Arvectum Proxy Launcher.exe' = $build.exe_sha256
+              'build_manifest.json' = $build.portable_build_manifest_sha256
+              'WINDOWS_WINDIVERT/ArvectumProxyWinDivertRoutingService.exe' = $build.windivert_service_sha256
+              'WINDOWS_WINDIVERT/windivert-dependency.json' = $build.windivert_dependency_manifest_sha256
+              'WINDOWS_WINDIVERT/windivert-stack-build.json' = $build.windivert_stack_manifest_sha256
+              'WINDOWS_WINDIVERT/windivert_service_helper.ps1' = $build.windivert_service_helper_sha256
+              'WINDOWS_WINDIVERT/WinDivert64.sys' = '8da085332782708d8767bcace5327a6ec7283c17cfb85e40b03cd2323a90ddc2'
+              'WINDOWS_WINDIVERT/WinDivert.dll' = 'c1e060ee19444a259b2162f8af0f3fe8c4428a1c6f694dce20de194ac8d7d9a2'
+              'WINDOWS_WINDIVERT/WinDivert-LICENSE' = '14a0cb5214d536e4fdae6aa3f5696f981eeda106cd026e9794bba489ee79d628'
+            }.GetEnumerator()) {
+              if ((Get-FileHash -LiteralPath (Join-Path $verify $entry.Key) -Algorithm SHA256).Hash.ToLowerInvariant() -cne $entry.Value) {
+                throw "Promoted portable payload hash mismatch: $($entry.Key)"
+              }
+            }
+            $signature = Get-AuthenticodeSignature -LiteralPath (Join-Path $verify 'WINDOWS_WINDIVERT/WinDivert64.sys')
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -cne '043589F75FCE2795E7F2CC3E526D46784D5DDAB3') {
+              throw 'Promoted portable driver signature mismatch.'
+            }
+            & .build-venv/Scripts/python.exe tools/third_party_license_bundle.py --verify --output (Join-Path $verify 'THIRD_PARTY_LICENSES')
+            if ($LASTEXITCODE -ne 0) { throw 'Final portable license verification failed.' }
+          } finally {
+            Remove-Item -LiteralPath $verify -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - uses: actions/upload-artifact@v4
         with:
