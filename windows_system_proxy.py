@@ -582,6 +582,54 @@ def _refresh_internet() -> None:
         core._log("refresh error: %r" % exc)
 
 
+def _verify_enabled_internet_state(settings) -> bool:
+    """Verify publication after refresh; repair only the observed absent DWORD."""
+    core = _core()
+    try:
+        with io.open(core._internet_backup_path(), "r", encoding="utf-8") as stream:
+            saved = json.load(stream)
+    except (OSError, ValueError):
+        return False
+    def well_formed(values):
+        return core._valid_internet_backup(values) and all(
+            isinstance(values[name], dict)
+            and isinstance(values[name].get("exists"), bool)
+            and "value" in values[name]
+            for name in _INTERNET_SETTINGS_NAMES
+        )
+
+    if not well_formed(saved):
+        return False
+    expected = _applied_internet_state(saved, settings)
+
+    def exact(values):
+        return well_formed(values) and all(
+            _state_item_matches(values[name], expected[name])
+            for name in _INTERNET_SETTINGS_NAMES
+        )
+
+    def eligible(values):
+        return (
+            well_formed(values)
+            and not saved["AutoDetect"].get("exists")
+            and _state_item_matches(values["AutoDetect"], saved["AutoDetect"])
+            and all(_state_item_matches(values[name], expected[name])
+                    for name in _INTERNET_SETTINGS_NAMES if name != "AutoDetect")
+        )
+
+    current = core._read_internet_settings()
+    if exact(current):
+        return True
+    if not eligible(current) or not eligible(core._read_internet_settings()):
+        return False
+    # A bounded repair of an absent value, not another full enable. Never
+    # interpret absence as disabled or overwrite a present WPAD setting.
+    if not core._reg_set("AutoDetect", "0", "REG_DWORD"):
+        return False
+    core._refresh_internet()
+    return exact(core._read_internet_settings())
+
+
 def enable_system_proxy() -> bool:
     """Enable the owned PAC/env state only after rollback evidence is durable."""
     core = _core()
@@ -605,15 +653,20 @@ def enable_system_proxy() -> bool:
     ) and ok
     # Recovery Run/autostart stays in its existing owner until a later slice.
     ok = core._enable_recovery_autostart() and ok
-    if not ok:
-        core._restore_internet_backup()
-        core._disable_client_proxy_env()
-        core._disable_recovery_autostart()
+    if ok:
         core._refresh_internet()
-        core._log("system proxy enable failed; rolled back")
+        ok = _verify_enabled_internet_state(settings)
+    if not ok:
+        # Keep recovery ownership if a foreign change prevents exact rollback.
+        restored = core._restore_internet_backup()
+        env_restored = core._disable_client_proxy_env()
+        if restored and env_restored:
+            core._disable_recovery_autostart()
+        core._refresh_internet()
+        core._log("system proxy enable failed; rollback %s" %
+                  ("completed" if restored and env_restored else "pending"))
         return False
 
-    core._refresh_internet()
     core._log("system proxy enabled: %s" % url)
     return True
 
