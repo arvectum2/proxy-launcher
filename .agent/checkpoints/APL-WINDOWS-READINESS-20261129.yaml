@@ -1,0 +1,24 @@
+version: 2
+repository: arvectum2/proxy-launcher
+task_id: APL-WINDOWS-READINESS-20261129
+status: in_progress
+goal: "Prepare next Windows desktop release candidate from exact current main and physically validate permitted safe stages on ArutyunovNS; no live install or publication."
+definition_of_done:
+  - "Exact current main baseline, isolated Windows worktree, pinned build/dependency provenance and relevant CI."
+  - "Windows source tests, native protocol/compiler checks, new-version installer and portable candidate artifacts with exact digest."
+  - "Physical candidate acceptance for routing and recovery; explicit Owner gate before replacing existing install, modifying system routing or publishing."
+completed:
+  - "Windows ARC direct route online; existing v0.2.16 installed, executable SHA256 4CA496847E637FF80D0E25944A6A456BCC8FC674D117074067740C00A7B4E18A, NotSigned. Existing PIDs 11628 and 13176 not stopped."
+  - "Old Windows checkout ecf1e221 preserved. Exact GitHub main e4818e1c3c14cb6677f895d9fc15a967376e903c fetched into separate worktree agent/apl-windows-readiness-20261129."
+  - "Windows Python 3.14.10: 93/93 selected fake/contract routing, WinDivert, recovery and packaging tests PASS. Native MSVC x64 protocol build /W4 /WX /MT and test exit 0 WINDIVERT_SERVICE_PROTOCOL_PASS; SHA256 C7AA0D0542F9E4CD2A8332C3F1D905BBC67D4D5970F2EC992BF90F27D1B3B0C9."
+current: "Draft desktop 0.2.17 candidate metadata prepared, 99/99 Windows tests PASS; exact pinned CI and candidate artifact checks pending. Existing install untouched."
+pending:
+  - "Local Inno Setup 6.7.1 ISCC.exe found; old CPython 3.12 launcher target missing. Use exact pinned hosted Windows CI for candidate packages; local controlled CPython recovery remains gated. Do not modify system Python/trust."
+  - "Prepare new-version candidate, exact CI, installer and portable hashes; no modification of published v0.2.16."
+  - "Physical routing/recovery test of candidate requires safe isolation or explicit owner approval of disruption; no production installation/publishing/signing."
+  - "Refresh native publisher-trust REVIEW packet separately; Owner retains certificate/spend/signing decision."
+last_verified_commit: "e4818e1c3c14cb6677f895d9fc15a967376e903c"
+test_results:
+  - "Draft VERSION 0.2.17 metadata/core/version-policy generated; version consistency plus Windows subset 99/99 PASS on Python 3.14.10. New tag absent; no tag or release created."
+  - "93 Python PASS on actual Windows 11 using 3.14.10; pinned 3.12.10 not yet verified. Native protocol test PASS with expected rejected invalid requests. Existing app PIDs unchanged. No driver/service mutation, no real proxy values read."
+resume_instruction: "ARC only. Windows worktree C:/Users/GN/source/apl-windows-readiness-20261129, branch agent/apl-windows-readiness-20261129. Verify HEAD and checkpoint, locate pinned local controlled toolchain; do not install system components or modify working APL. Prepare candidate and safe tests before explicitly authorized physical disruption. Android remains separate draft PR400, read its latest checkpoint before resuming; do not merge or activate. Do not publish or sign without separate Owner decision."
