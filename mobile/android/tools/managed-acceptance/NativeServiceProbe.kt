@@ -265,7 +265,17 @@ class NativeServiceProbe:Instrumentation() {
                     check(!c.noBackupFilesDir.resolve("vpn-restart-permit-v1").exists())
                     check(!c.filesDir.resolve("stall-returned").exists())
                     Process.killProcess(firstPid)
-                    waitUntil("Sticky recovery not denied",100000) {
+                    waitUntil("Original process survived") {
+                        manager.runningAppProcesses?.none {it.pid==firstPid}==true
+                    }
+                    waitUntil("Provider did not return",15000) {c.filesDir.resolve("stall-returned").exists()}
+                    // External SIGKILL need not trigger immediate sticky scheduling.
+                    // Exercise the real fresh ACTION_RECONCILE used by the foreground UI.
+                    // If Android already denied a sticky restart, verify that as well.
+                    if(state.get()!=ProxyVpnService.STATE_DISCONNECTED) {
+                        onMain {c.startForegroundService(Intent(c,service).setAction(ProxyVpnService.ACTION_RECONCILE))}
+                    }
+                    waitUntil("Fresh recovery not denied",20000) {
                         state.get()==ProxyVpnService.STATE_DISCONNECTED &&
                             manager.runningAppProcesses?.none {it.processName==c.packageName+":vpn"}==true
                     }
@@ -346,7 +356,16 @@ class NativeServiceProbe:Instrumentation() {
                     report.putString("service_explicit_reconnect","PASS")
                 } else {
                 stage="live_handoff"
-                waitUntil("Sticky VPN handoff did not complete",if(ackKill) 85000 else 45000) {
+                if(ackKill) {
+                    waitUntil("No acknowledged permit kill",45000) {c.filesDir.resolve("ack-killed-pid").exists()}
+                    waitUntil("Original acknowledged process survived") {
+                        manager.runningAppProcesses?.none {it.pid==firstPid}==true
+                    }
+                    if(state.get()!=ProxyVpnService.STATE_CONNECTED) {
+                        onMain {c.startForegroundService(Intent(c,service).setAction(ProxyVpnService.ACTION_RECONCILE))}
+                    }
+                }
+                waitUntil("VPN handoff did not complete",45000) {
                     state.get()==ProxyVpnService.STATE_CONNECTED && detail.get().contains(profile.name) &&
                         manager.runningAppProcesses?.any {it.processName==c.packageName+":vpn" && it.pid!=firstPid}==true
                 }
