@@ -71,7 +71,8 @@ class SecureProfileStore(context: Context) {
     internal fun requiresManagedRecovery(): Boolean = managedRecoveryRequired || !managedGate.ordinaryWritesAllowed()
 
     private fun <T> ordinaryWrite(block: () -> T): T =
-        ManagedOrdinaryWriteGuard.write(managedGate,{ managedRecoveryRequired },block)
+        ManagedOrdinaryWriteGuard.write(managedGate,{ managedRecoveryRequired },
+            wait = android.os.Looper.myLooper() != android.os.Looper.getMainLooper(), block = block)
 
     private fun ordinaryWriteIfAvailable(block: () -> Unit) =
         ManagedOrdinaryWriteGuard.ifAvailable(managedGate,{ managedRecoveryRequired },block)
@@ -90,9 +91,8 @@ class SecureProfileStore(context: Context) {
     }
 
     /** Read-only classification, never clears an abandoned marker or restores data. */
-    @Synchronized
     internal fun inspectManagedCrash(allowed: () -> Boolean): ManagedRecoveryEvidence.State {
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.tryAuthority({ ManagedRecoveryEvidence.State.UNKNOWN }) {
             if (!managedProcessIdle() || !allowed()) return ManagedRecoveryEvidence.State.UNKNOWN
             return managedGate.inspectPending { payload ->
                 if (!managedProcessIdle() || !allowed()) ManagedRecoveryEvidence.State.UNKNOWN
@@ -108,16 +108,14 @@ class SecureProfileStore(context: Context) {
         return disk
     }
 
-    @Synchronized
     internal fun prepareManagedRecoveryReview(allowed: () -> Boolean): ManagedRecoveryReview? =
-        synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        ManagedOrdinaryWriteGuard.tryAuthority({ null }) {
             ManagedRecoveryReview.prepare(managedGate,{ managedEvidenceKey(false) },::verifiedManagedDiskState,
                 android.os.SystemClock::elapsedRealtime) { managedProcessIdle() && allowed() }
         }
 
-    @Synchronized
     internal fun acknowledgeManagedRecovery(review: ManagedRecoveryReview,allowed: () -> Boolean): Boolean {
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.tryAuthority({ review.cancel(); false }) {
             val success=review.confirm(managedGate,{ managedEvidenceKey(false) },::verifiedManagedDiskState) {
                 managedProcessIdle() && allowed()
             }
@@ -154,11 +152,10 @@ class SecureProfileStore(context: Context) {
         return ks.getKey(KEY_ALIAS,null) as? SecretKey ?: error("Profile key unavailable")
     }
 
-    @Synchronized
     internal fun prepareManagedRefresh(catalog: SecureSubscriptionStore, fetched: SecureSubscriptionStore.ManagedFetchInput,
                                        items: List<ImportedProxy>, selected: String?,
                                        allowed: () -> Boolean): ManagedChangeReview? {
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.tryAuthority({ null }) {
             if (managedRecoveryRequired || !managedProcessIdle() || !allowed()) return null
             runCatching {
                 catalog.withManagedCatalog {
@@ -205,10 +202,9 @@ class SecureProfileStore(context: Context) {
         return ManagedPreferenceSchema.patch(raw,before,txn.after,txn.source.id,journal)
     }
 
-    @Synchronized
     internal fun prepareManagedRollback(catalog: SecureSubscriptionStore, source: SavedSubscription,
                                         selected: String?, allowed: () -> Boolean): ManagedChangeReview? {
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.tryAuthority({ null }) {
             if (managedRecoveryRequired || !managedProcessIdle() || !allowed()) return null
             runCatching {
                 catalog.withManagedCatalog {
@@ -227,11 +223,10 @@ class SecureProfileStore(context: Context) {
         }
     }
 
-    @Synchronized
     internal fun confirmManagedChange(review: ManagedChangeReview, catalog: SecureSubscriptionStore,
                                       selected: () -> String?, allowed: () -> Boolean,
                                       acceptRollbackReplacement: Boolean): ManagedCrashTransaction.Outcome {
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.tryAuthority({ review.cancel(); ManagedCrashTransaction.Outcome.BUSY }) {
             val permitted = { !managedRecoveryRequired && managedProcessIdle() && allowed() }
             val outcome = catalog.withManagedCatalog {
                 review.confirm(managedTransaction,managedBackend::read,{ catalog.managedRevision(review.source) },
@@ -252,7 +247,6 @@ class SecureProfileStore(context: Context) {
     }.getOrDefault(false)
 
 
-    @Synchronized
     internal fun prepareManagedProfileEdit(catalog:SecureSubscriptionStore, expected:ResolvedProxyProfile,
                                            edited:ProxyProfile, password:CharArray?, selected:String?,
                                            allowed:()->Boolean):ManagedOwnershipReview? = prepareOwnedProfileReview(catalog,expected,selected,allowed) { raw,source,revision ->
@@ -268,7 +262,6 @@ class SecureProfileStore(context: Context) {
             { managedJournalKey(false) },replacement,encrypted)
     }
 
-    @Synchronized
     internal fun prepareManagedProfileDelete(catalog:SecureSubscriptionStore,expected:ResolvedProxyProfile,
                                              selected:String?,allowed:()->Boolean):ManagedOwnershipReview? =
         prepareOwnedProfileReview(catalog,expected,selected,allowed) { raw,source,revision ->
@@ -278,8 +271,8 @@ class SecureProfileStore(context: Context) {
 
     private fun prepareOwnedProfileReview(catalog:SecureSubscriptionStore,expected:ResolvedProxyProfile,selected:String?,
                                           allowed:()->Boolean,build:(Map<String,Any>,SavedSubscription,String)->ManagedOwnershipReview?):ManagedOwnershipReview? =
-        synchronized(ManagedOrdinaryWriteGuard.monitor) {
-            if(managedRecoveryRequired || !managedProcessIdle() || !allowed()) return@synchronized null
+        ManagedOrdinaryWriteGuard.tryAuthority({ null }) {
+            if(managedRecoveryRequired || !managedProcessIdle() || !allowed()) return@tryAuthority null
             runCatching {
                 catalog.withManagedCatalog {
                     val lease=managedGate.acquire().lease ?: return@withManagedCatalog null
@@ -299,11 +292,10 @@ class SecureProfileStore(context: Context) {
         }
 
     /** Dormant adapter: caller must cancel on lifecycle/selection change and show rollback-loss warning. */
-    @Synchronized
     internal fun prepareManagedOwnership(catalog: SecureSubscriptionStore, source: SavedSubscription,
                                          selected: String?, allowed: () -> Boolean,
                                          edited: ProxyProfile? = null, encryptedCredential: String? = null): ManagedOwnershipReview? {
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.tryAuthority({ null }) {
             if (managedRecoveryRequired || !managedProcessIdle() || !allowed()) return null
             return runCatching {
                 catalog.withManagedCatalog {
@@ -321,11 +313,10 @@ class SecureProfileStore(context: Context) {
         }
     }
 
-    @Synchronized
     internal fun confirmManagedOwnership(review: ManagedOwnershipReview, catalog: SecureSubscriptionStore,
                                          selected: () -> String?, allowed: () -> Boolean,
                                          acceptRollbackLoss: Boolean): ManagedCrashTransaction.Outcome {
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.tryAuthority({ review.cancel(); ManagedCrashTransaction.Outcome.BUSY }) {
             val permitted = { !managedRecoveryRequired && managedProcessIdle() && allowed() && selected() == review.selected }
             val outcome = catalog.withManagedCatalog {
                 review.confirm(managedTransaction,{ catalog.managedRevision(review.source) },permitted,acceptRollbackLoss,
@@ -390,7 +381,6 @@ class SecureProfileStore(context: Context) {
     }
 
     /** UI-only disconnected import. Existing profiles, selection and priority are untouched. */
-    @Synchronized
     fun appendImportedProfiles(items: List<ImportedProxy>): Int {
         return ordinaryWrite {
             require(items.size in 1..ProxyBatchImport.MAX_ENTRIES)
@@ -634,7 +624,6 @@ class SecureProfileStore(context: Context) {
         }
     }
 
-    @Synchronized
     fun consumeVpnProcessRestartPending(): Boolean {
         return ordinaryWrite {
             val pending = prefs.getBoolean(KEY_VPN_PROCESS_RESTART_PENDING, false)

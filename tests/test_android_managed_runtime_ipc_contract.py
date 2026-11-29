@@ -17,7 +17,7 @@ class RuntimeIpcContract(unittest.TestCase):
         self.assertIn('requireProfileWriterProcess(it); it.getSharedPreferences',STORE)
         self.assertIn('name == context.packageName',IPC)
         self.assertLess(VPN.index('ManagedVpnProcessLease.enter'),VPN.index('store = VpnProfileStore(this)'))
-        self.assertIn('synchronized(ManagedOrdinaryWriteGuard.monitor)',IPC)
+        self.assertIn('ManagedOrdinaryWriteGuard.withAuthority',IPC)
         self.assertIn('managedBackend.read() == disk',STORE)
     def test_closed_same_uid_provider(self):
         for manifest in (ANDROID/'app/src/main/AndroidManifest.xml',ANDROID/'tools/managed-acceptance/AndroidManifest.xml'):

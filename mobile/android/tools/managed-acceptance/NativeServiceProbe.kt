@@ -79,6 +79,17 @@ class NativeServiceProbe:Instrumentation() {
             val consentDeadline=SystemClock.elapsedRealtime()+8000
             while(VpnService.prepare(a)!=null && SystemClock.elapsedRealtime()<consentDeadline) Thread.sleep(100)
             check(VpnService.prepare(a)==null);report.putString("service_consent","PASS")
+            if(phase=="authorityseed") {
+                val store=SecureProfileStore(c);val catalog=SecureSubscriptionStore(c)
+                onMain {
+                    store.saveProfile(ProxyProfile("fixture-anchor","Z backup","127.0.0.1",18082,ProxyType.HTTP),null,true)
+                    store.saveProfile(ProxyProfile("fixture-primary","A primary","127.0.0.1",18081,ProxyType.HTTP),null,false)
+                    store.setPrimaryProfileId("fixture-primary");store.setActiveProfile("fixture-anchor")
+                    store.setAutoProfileSelection(true)
+                    catalog.add("https://example.com/live-authority-fixture")
+                }
+                report.putString("result","PASS:seed");finish(0,report);return
+            }
             stage="loopback_proxy"
             val local=ServerSocket(0,2,InetAddress.getByName("127.0.0.1"));server=local;local.soTimeout=if(phase=="abrupt" || phase=="ackkill") 150000 else 55000
             val proxyError=AtomicReference<String?>();val proxyDone=CountDownLatch(1)
@@ -297,6 +308,24 @@ class NativeServiceProbe:Instrumentation() {
                 }
                 if(fault) {
                     stage="uncertain_handoff"
+                    if(afterCommit) {
+                        // Provider owns the lock while the UI attempts an ordinary save.
+                        // Refuse promptly rather than enqueue a write after the caller timed out.
+                        waitUntil("No admitted provider stall",45000) {
+                            c.filesDir.resolve("stall-at").isFile
+                        }
+                        val busyRaw=disk.readVerified()
+                        val start=SystemClock.elapsedRealtime()
+                        onMain {
+                            val error=runCatching {store.saveProfile(ordinary.copy(host="busy.invalid"),null,false)}.exceptionOrNull()
+                            check(error is ProfileAuthorityBusyException)
+                            check(store.listProfiles().any{it.id==ordinary.id && it.host=="127.0.0.1"})
+                            check(store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}==null)
+                        }
+                        check(SystemClock.elapsedRealtime()-start<1000)
+                        check(!c.filesDir.resolve("stall-returned").exists() && disk.matches(busyRaw))
+                        report.putString("service_ui_busy_refusal","PASS")
+                    }
                     waitUntil("No terminal IPC failure",45000) {
                         state.get()==ProxyVpnService.STATE_ERROR &&
                             manager.runningAppProcesses?.none {it.processName==c.packageName+":vpn"}==true

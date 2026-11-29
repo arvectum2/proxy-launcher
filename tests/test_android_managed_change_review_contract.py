@@ -44,7 +44,8 @@ class ChangeReviewContract(unittest.TestCase):
         self.assertIn('store.prepareManagedRefresh(catalog,request.input,items,selected())',controller)
         self.assertIn('if(!dialogs.permits(ticket) || !allowed()) return',controller)
         self.assertIn('managedSubscriptions?.invalidate()',main)
-        self.assertIn('if(error is ManagedRecoveryRequiredException) R.string.managed_recovery_required else fallback',main)
+        self.assertIn('is ManagedRecoveryRequiredException -> R.string.managed_recovery_required',main)
+        self.assertIn('is ProfileAuthorityBusyException -> R.string.managed_busy',main)
     def test_owned_edit_delete_and_downgrade_gate(self):
         main=(BASE/'MainActivity.kt').read_text()
         store=(BASE/'storage/SecureProfileStore.kt').read_text()

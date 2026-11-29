@@ -30,7 +30,7 @@ def run(phase):
     print(phase, result,flush=True)
     assert 'INSTRUMENTATION_RESULT: result=PASS\n' in result.replace('\r','')
     assert 'INSTRUMENTATION_CODE: 0' in result
-    expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'reconnect':14,'livebefore':11,'liveafter':11,'abrupt':8,'ackkill':13,'unacknowledged':3,'pending':10,'fresh':1}[phase]
+    expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'reconnect':14,'livebefore':11,'liveafter':12,'abrupt':8,'ackkill':13,'unacknowledged':3,'pending':10,'fresh':1}[phase]
     assert sum(line.startswith('INSTRUMENTATION_RESULT: service_') and line.endswith('=PASS') for line in result.splitlines())==expected
 if __name__=='__main__':
     assert len(sys.argv)==2

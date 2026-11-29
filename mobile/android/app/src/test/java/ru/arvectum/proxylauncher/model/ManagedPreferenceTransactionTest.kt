@@ -395,7 +395,7 @@ class ManagedPreferenceTransactionTest {
         val allowed=java.util.concurrent.atomic.AtomicBoolean(true)
         val wrote=java.util.concurrent.atomic.AtomicBoolean(false)
         lateinit var worker:Thread
-        synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        ManagedOrdinaryWriteGuard.withAuthority {
             worker=Thread {
                 attempted.countDown()
                 allowed.set(runCatching { ManagedOrdinaryWriteGuard.write(gate,{false}){wrote.set(true)} }.isSuccess)
@@ -407,6 +407,28 @@ class ManagedPreferenceTransactionTest {
         }
         worker.join(2000)
         assertFalse(worker.isAlive);assertFalse(allowed.get());assertFalse(wrote.get())
+    }
+
+    @Test fun uiAuthorityBusyRefusesWithoutQueueingOrMutation() = withOwnershipFixture { _,_,gate ->
+        val entered=java.util.concurrent.CountDownLatch(1)
+        val release=java.util.concurrent.CountDownLatch(1)
+        val owner=Thread {
+            ManagedOrdinaryWriteGuard.withAuthority {
+                entered.countDown()
+                check(release.await(5,java.util.concurrent.TimeUnit.SECONDS))
+            }
+        }.apply {start()}
+        try {
+            assertTrue(entered.await(2,java.util.concurrent.TimeUnit.SECONDS))
+            var writes=0
+            val failure=runCatching { ManagedOrdinaryWriteGuard.write(gate,{false},wait=false){writes++} }.exceptionOrNull()
+            assertTrue(failure is ru.arvectum.proxylauncher.storage.ProfileAuthorityBusyException)
+            ManagedOrdinaryWriteGuard.ifAvailable(gate,{false}){writes++}
+            assertEquals("busy",ManagedOrdinaryWriteGuard.tryAuthority({"busy"}){writes++;"entered"})
+            assertEquals(0,writes)
+        } finally {release.countDown();owner.join(2000)}
+        assertFalse(owner.isAlive)
+        assertEquals(1,ManagedOrdinaryWriteGuard.write(gate,{false},wait=false){1})
     }
 
     @Test fun markerProbeDoesNotCreateFilesAndRejectsAmbiguousDirectory() {

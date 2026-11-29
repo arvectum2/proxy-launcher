@@ -70,7 +70,7 @@ class ManagedNativeFixtureContract(unittest.TestCase):
         self.assertIn("=='apl_native_service'",runner)
         self.assertIn("'ro.kernel.qemu'",runner)
         self.assertIn("'ro.build.version.sdk'",runner)
-        self.assertIn("expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'reconnect':14,'livebefore':11,'liveafter':11,'abrupt':8,'ackkill':13,'unacknowledged':3,'pending':10,'fresh':1}",runner)
+        self.assertIn("expected={'normal':9,'revoke':9,'auto':10,'live':12,'livefault':9,'reconnect':14,'livebefore':11,'liveafter':12,'abrupt':8,'ackkill':13,'unacknowledged':3,'pending':10,'fresh':1}",runner)
         self.assertNotIn("'appops'",runner)
 
     def test_live_handoff_and_uncertain_ack_fixture(self):

@@ -211,16 +211,29 @@ internal class ManagedCrashGate(
     }
 }
 
-/** Shared monitor across every store instance in one process, not a cross-process cache fix. */
+/** One authoritative lock for all profile writes, including provider and managed operations. */
 internal class ManagedRecoveryRequiredException : IllegalStateException("Profile storage recovery required")
+internal class ProfileAuthorityBusyException : IllegalStateException("Profile storage busy")
 
 internal object ManagedOrdinaryWriteGuard {
-    val monitor = Any()
-    fun <T> write(gate: ManagedCrashGate, latched: () -> Boolean, block: () -> T): T = synchronized(monitor) {
-        if (latched() || !gate.ordinaryWritesAllowed()) throw ManagedRecoveryRequiredException()
-        block()
+    private val authority = java.util.concurrent.locks.ReentrantLock()
+    inline fun <T> withAuthority(block: () -> T): T {
+        authority.lock()
+        try { return block() } finally { authority.unlock() }
     }
-    fun ifAvailable(gate: ManagedCrashGate, latched: () -> Boolean, block: () -> Unit) = synchronized(monitor) {
-        if (!latched() && gate.ordinaryWritesAllowed()) block()
+    inline fun <T> tryAuthority(onBusy: () -> T, block: () -> T): T {
+        if (!authority.tryLock()) return onBusy()
+        try { return block() } finally { authority.unlock() }
     }
+    fun <T> write(gate: ManagedCrashGate, latched: () -> Boolean, wait: Boolean = true, block: () -> T): T {
+        val checked = {
+            if (latched() || !gate.ordinaryWritesAllowed()) throw ManagedRecoveryRequiredException()
+            block()
+        }
+        return if (wait) withAuthority(checked)
+        else tryAuthority({ throw ProfileAuthorityBusyException() },checked)
+    }
+    // Constructor/read migration must not block a UI reader on a provider write.
+    fun ifAvailable(gate: ManagedCrashGate, latched: () -> Boolean, block: () -> Unit) =
+        tryAuthority({ Unit }) { if (!latched() && gate.ordinaryWritesAllowed()) block() }
 }

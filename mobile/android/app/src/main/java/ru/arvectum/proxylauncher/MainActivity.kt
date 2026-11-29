@@ -72,6 +72,7 @@ import ru.arvectum.proxylauncher.ui.ResponsiveUiPolicy
 import ru.arvectum.proxylauncher.ui.ManagedSubscriptionActivation
 import ru.arvectum.proxylauncher.ui.ManagedSubscriptionController
 import ru.arvectum.proxylauncher.storage.ManagedRecoveryRequiredException
+import ru.arvectum.proxylauncher.storage.ProfileAuthorityBusyException
 import ru.arvectum.proxylauncher.tunnel.ProxyProtocolProbe
 import ru.arvectum.proxylauncher.tunnel.ProxyVpnService
 import ru.arvectum.proxylauncher.tunnel.TunnelResumeAction
@@ -118,7 +119,11 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setMessage(message).setPositiveButton(android.R.string.ok,null).show()
     }
     private fun storageError(error:Throwable,fallback:Int):Int =
-        if(error is ManagedRecoveryRequiredException) R.string.managed_recovery_required else fallback
+        when(error) {
+            is ManagedRecoveryRequiredException -> R.string.managed_recovery_required
+            is ProfileAuthorityBusyException -> R.string.managed_busy
+            else -> fallback
+        }
 
     private lateinit var poolUiStore: PoolUiStateStore
 
@@ -526,7 +531,7 @@ class MainActivity : Activity() {
                         if (enabled) PrimaryRestorePolicy.RETURN_TO_PRIMARY
                         else PrimaryRestorePolicy.STAY_ON_CURRENT,
                     )
-                }.onFailure { if(it is ManagedRecoveryRequiredException) showManagedResult(R.string.managed_recovery_required) }
+                }.onFailure { if(it is ManagedRecoveryRequiredException || it is ProfileAuthorityBusyException) showManagedResult(storageError(it,R.string.managed_unavailable)) }
                 dialog.dismiss()
             }
             .setNegativeButton(getString(R.string.apl_close_a7a40), null)
@@ -936,7 +941,7 @@ class MainActivity : Activity() {
                         if (checked) PrimaryRestorePolicy.RETURN_TO_PRIMARY
                         else PrimaryRestorePolicy.STAY_ON_CURRENT,
                     )
-                }.onFailure { if(it is ManagedRecoveryRequiredException) { popup.dismiss();showManagedResult(R.string.managed_recovery_required) } }
+                }.onFailure { if(it is ManagedRecoveryRequiredException || it is ProfileAuthorityBusyException) { popup.dismiss();showManagedResult(storageError(it,R.string.managed_unavailable)) } }
             }
         }
         rows.addView(
@@ -1354,7 +1359,8 @@ class MainActivity : Activity() {
             updateProfileControls()
             true
         } catch (error: Exception) {
-            renderState(ProxyVpnService.STATE_ERROR, getString(storageError(error,R.string.apl_failed_to_select_proxy_c4629)))
+            if(error is ProfileAuthorityBusyException) showManagedResult(R.string.managed_busy)
+            else renderState(ProxyVpnService.STATE_ERROR, getString(storageError(error,R.string.apl_failed_to_select_proxy_c4629)))
             refreshProfileChoices(currentSelectionKey())
             false
         }
@@ -2380,7 +2386,8 @@ class MainActivity : Activity() {
             store.deleteProfile(id)
             poolUiStore.removeHealth(id)
         } catch (error: Exception) {
-            renderState(ProxyVpnService.STATE_ERROR, getString(storageError(error,R.string.apl_failed_to_delete_profile_838f1)))
+            if(error is ProfileAuthorityBusyException) showManagedResult(R.string.managed_busy)
+            else renderState(ProxyVpnService.STATE_ERROR, getString(storageError(error,R.string.apl_failed_to_delete_profile_838f1)))
             return
         }
         refreshProfileChoices(currentSelectionKey())

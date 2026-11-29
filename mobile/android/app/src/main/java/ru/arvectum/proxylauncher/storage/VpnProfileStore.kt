@@ -66,7 +66,7 @@ class VpnProfileStoreProvider : ContentProvider() {
 
     override fun call(method: String, arg: String?, extras: Bundle?): Bundle {
         requireCaller()
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.withAuthority {
             val result = Bundle()
             try {
                 val needsId = method in setOf("load","setLastAuto","markFailed")
@@ -119,7 +119,7 @@ class VpnProfileStoreProvider : ContentProvider() {
         requireCaller()
         require(uri.authority == requireNotNull(context).packageName + ".vpnprofiles" &&
             uri.pathSegments == listOf("profiles") && uri.query == null && uri.fragment == null && projection == null)
-        return synchronized(ManagedOrdinaryWriteGuard.monitor) {
+        return ManagedOrdinaryWriteGuard.withAuthority {
             try {
                 admit(queryArgs,false)
                 val rows = store.listProfiles()
