@@ -31,7 +31,7 @@ class EngineeringCompletionContractTests(unittest.TestCase):
 
     def test_all_permanent_hygiene_guards_are_wired_cross_platform(self):
         workflow = CANONICAL_WORKFLOW.read_text(encoding="utf-8")
-        self.assertIn("os: [ubuntu-latest, macos-latest, windows-latest]", workflow)
+        self.assertIn("os: [ubuntu-24.04, macos-latest, windows-latest]", workflow)
         for relative in REQUIRED_HYGIENE_GUARDS:
             with self.subTest(path=relative):
                 self.assertTrue((ROOT / relative).is_file())
