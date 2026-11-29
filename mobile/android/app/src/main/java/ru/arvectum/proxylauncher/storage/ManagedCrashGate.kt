@@ -28,6 +28,17 @@ internal class ManagedCrashGate(
         val heldPaths = mutableSetOf<Path>()
     }
 
+    /** Read-only marker probe; not a substitute for acquiring the managed lease.
+     * Default-process callers serialize this probe and writes with all managed operations.
+     * The VPN process already holds the lifetime lease, so it cannot race a managed mutation.
+     */
+    internal fun ordinaryWritesAllowed(): Boolean = runCatching {
+        if (Files.notExists(directory,LinkOption.NOFOLLOW_LINKS))
+            Files.isDirectory(directory.toAbsolutePath().parent,LinkOption.NOFOLLOW_LINKS)
+        else Files.isDirectory(directory,LinkOption.NOFOLLOW_LINKS) &&
+            Files.notExists(directory.resolve("managed.pending"),LinkOption.NOFOLLOW_LINKS)
+    }.getOrDefault(false)
+
     /** Nonblocking; any uncertainty fails closed. */
     fun acquire(): Acquisition = acquireInternal(false)
 
@@ -105,6 +116,9 @@ internal class ManagedCrashGate(
         private var resolved = false
         private var markerDurable = false
         private fun usable() = !closed && channel.isOpen && lock.isValid
+
+        @Synchronized
+        internal fun isHeld(): Boolean = usable()
 
         /** Authenticated fingerprints only. Never overwrite an existing marker. */
         @Synchronized
@@ -195,4 +209,31 @@ internal class ManagedCrashGate(
             }
         }
     }
+}
+
+/** One authoritative lock for all profile writes, including provider and managed operations. */
+internal class ManagedRecoveryRequiredException : IllegalStateException("Profile storage recovery required")
+internal class ProfileAuthorityBusyException : IllegalStateException("Profile storage busy")
+
+internal object ManagedOrdinaryWriteGuard {
+    private val authority = java.util.concurrent.locks.ReentrantLock()
+    inline fun <T> withAuthority(block: () -> T): T {
+        authority.lock()
+        try { return block() } finally { authority.unlock() }
+    }
+    inline fun <T> tryAuthority(onBusy: () -> T, block: () -> T): T {
+        if (!authority.tryLock()) return onBusy()
+        try { return block() } finally { authority.unlock() }
+    }
+    fun <T> write(gate: ManagedCrashGate, latched: () -> Boolean, wait: Boolean = true, block: () -> T): T {
+        val checked = {
+            if (latched() || !gate.ordinaryWritesAllowed()) throw ManagedRecoveryRequiredException()
+            block()
+        }
+        return if (wait) withAuthority(checked)
+        else tryAuthority({ throw ProfileAuthorityBusyException() },checked)
+    }
+    // Constructor/read migration must not block a UI reader on a provider write.
+    fun ifAvailable(gate: ManagedCrashGate, latched: () -> Boolean, block: () -> Unit) =
+        tryAuthority({ Unit }) { if (!latched() && gate.ordinaryWritesAllowed()) block() }
 }

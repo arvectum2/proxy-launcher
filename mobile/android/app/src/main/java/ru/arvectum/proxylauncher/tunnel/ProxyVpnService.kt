@@ -19,15 +19,22 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
 import java.net.InetAddress
 import ru.arvectum.proxylauncher.MainActivity
+import ru.arvectum.proxylauncher.R
+import ru.arvectum.proxylauncher.ui.ManagedReviewMessages
 import ru.arvectum.proxylauncher.model.PrimaryRestorePolicy
 import ru.arvectum.proxylauncher.model.ProxyHealthStatus
 import ru.arvectum.proxylauncher.model.ProxyProfile
 import ru.arvectum.proxylauncher.model.ProxyType
 import ru.arvectum.proxylauncher.routing.SiteExclusionPolicy
 import ru.arvectum.proxylauncher.storage.ResolvedProxyProfile
-import ru.arvectum.proxylauncher.storage.SecureProfileStore
+import ru.arvectum.proxylauncher.storage.VpnProfileStore
+import ru.arvectum.proxylauncher.storage.VpnProfileStoreUnavailable
+import ru.arvectum.proxylauncher.storage.ManagedCrashGate
+import ru.arvectum.proxylauncher.storage.ManagedVpnProcessLease
+import ru.arvectum.proxylauncher.storage.managedProfileGate
 
 /**
  * Runs in :vpn, deliberately isolated from the UI process.
@@ -44,10 +51,14 @@ class ProxyVpnService : VpnService() {
     private val probe = ProxyProtocolProbe()
     private val failoverPolicy = FailoverPolicy()
     private val mainHandler = Handler(Looper.getMainLooper())
-    private lateinit var store: SecureProfileStore
+    private lateinit var store: VpnProfileStore
+    private lateinit var restartPermit: TunnelRestartPermit
+    private var profileGateStatus = ManagedCrashGate.Status.UNAVAILABLE
     private var tunFd: ParcelFileDescriptor? = null
     private var worker: Thread? = null
     private var preflightWorker: Thread? = null
+    private var storageTransition: Thread? = null
+    private var terminal = false
     private var monitorWorker: Thread? = null
     private var activePrepared: PreparedProxy? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -61,47 +72,70 @@ class ProxyVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
-        store = SecureProfileStore(this)
-        engine = Tun2ProxyEngineAdapter()
         ensureNotificationChannel()
+        // Acquire the process lease before accessing the authoritative profile store.
+        profileGateStatus = runCatching { ManagedVpnProcessLease.enter(managedProfileGate(this)) }
+            .getOrDefault(ManagedCrashGate.Status.UNAVAILABLE)
+        if (profileGateStatus == ManagedCrashGate.Status.ACQUIRED) {
+            store = VpnProfileStore(this)
+            restartPermit = TunnelRestartPermit(noBackupFilesDir.toPath(),
+                { Settings.Global.getInt(contentResolver,Settings.Global.BOOT_COUNT,-1) },
+                SystemClock::elapsedRealtime,Process.myPid(),Process.getStartElapsedRealtime())
+            engine = Tun2ProxyEngineAdapter()
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (profileGateStatus != ManagedCrashGate.Status.ACQUIRED) {
+            // A startForegroundService caller still needs foreground acknowledgement.
+            if (intent?.action != ACTION_DISCONNECT) startForegroundCompat(getString(R.string.managed_vpn_unavailable))
+            publishState(STATE_ERROR, getString(ManagedReviewMessages.vpnDenied(profileGateStatus)))
+            stopForegroundCompat()
+            stopSelf(startId)
+            terminateVpnProcess()
+            return START_NOT_STICKY
+        }
+        if (terminal) return START_NOT_STICKY
         when (intent?.action) {
             ACTION_DISCONNECT -> {
-                store.clearVpnProcessRestartPending()
                 stopTunnel(TunnelStopOrigin.USER_REQUEST)
                 return START_NOT_STICKY
             }
             ACTION_RECONCILE -> reconcileTunnelAfterForegroundResume()
-            ACTION_CONNECT -> {
-                store.clearVpnProcessRestartPending()
-                startTunnel()
-            }
-            null -> {
-                if (store.consumeVpnProcessRestartPending()) {
-                    startTunnel()
-                } else {
-                    stopForegroundCompat()
-                    stopSelf()
-                    return START_NOT_STICKY
-                }
-            }
+            ACTION_CONNECT -> startTunnel(explicit = true)
+            null -> startTunnel(sticky = true)
             else -> return START_NOT_STICKY
         }
         return START_STICKY
     }
 
     override fun onRevoke() {
-        store.clearVpnProcessRestartPending()
-        stopTunnel(TunnelStopOrigin.SYSTEM_REVOKE)
+        // VpnService delivers revocation on a Binder thread, not the main looper.
+        mainHandler.post {
+            if (profileGateStatus != ManagedCrashGate.Status.ACQUIRED) {
+                stopSelf()
+                terminateVpnProcess()
+            } else {
+                stopTunnel(TunnelStopOrigin.SYSTEM_REVOKE)
+            }
+        }
     }
 
     override fun onDestroy() {
-        stopAutoMonitor()
-        if (!stopping) shutdownEngineSilently()
+        if (profileGateStatus == ManagedCrashGate.Status.ACQUIRED) {
+            terminal=true
+            store.invalidate()
+            restartPermit.discard()
+            storageTransition=null
+            shutdownEngineSilently()
+            stopForegroundCompat()
+            // Revocation may destroy the Service before an async storage reply.
+            // Never retain a dead service's process/lease or revive it on completion.
+            terminateVpnProcess()
+        }
+        // Retain the process lease until actual process exit.
         super.onDestroy()
     }
 
@@ -125,9 +159,9 @@ class ProxyVpnService : VpnService() {
             hasActivePrepared = snapshot.prepared != null,
         )
         when (action) {
-            TunnelServiceReconcileAction.START_TUNNEL -> startTunnel()
+            TunnelServiceReconcileAction.START_TUNNEL -> startTunnel(sticky = true)
             TunnelServiceReconcileAction.REPORT_CONNECTED -> {
-                snapshot.prepared?.let(::publishConnectedState) ?: startTunnel()
+                snapshot.prepared?.let(::publishConnectedState) ?: startTunnel(sticky = true)
             }
             TunnelServiceReconcileAction.REPORT_CONNECTING -> {
                 val detail = if (snapshot.stopping || snapshot.failoverHandoff) {
@@ -140,9 +174,9 @@ class ProxyVpnService : VpnService() {
         }
     }
 
-    private fun startTunnel() {
+    private fun startTunnel(explicit: Boolean = false, sticky: Boolean = false) {
         val generation = synchronized(lock) {
-            if (worker?.isAlive == true || preflightWorker?.isAlive == true || tunFd != null) return
+            if (terminal || stopping || storageTransition != null || worker?.isAlive == true || preflightWorker != null || tunFd != null) return
             stopping = false
             failoverHandoff = false
             activePrepared = null
@@ -151,11 +185,37 @@ class ProxyVpnService : VpnService() {
         }
 
         startForegroundCompat("Проверяем прокси…")
+        // An explicit request invalidates any old permit. A fresh automatic
+        // start (including UI reconcile) requires a different process's permit.
+        // Do not let the uncertain database flag authorize a restart alone.
+        if (explicit && !restartPermit.discard()) { failStorage();return }
+        if (!explicit && (!sticky || !restartPermit.consume())) {
+            terminal=true
+            store.invalidate()
+            publishState(STATE_DISCONNECTED,"Отключено")
+            stopSelf();stopForegroundCompat();terminateVpnProcess()
+            return
+        }
         publishState(STATE_CONNECTING, "Проверяем прокси…")
 
         val thread = Thread({
             val proxyPrepared = try {
+                if (explicit) store.clearVpnProcessRestartPending()
+                if (sticky && !store.consumeVpnProcessRestartPending()) {
+                    mainHandler.post {
+                        if (generation == sessionGeneration && !stopping) {
+                            terminal=true
+                            shutdownEngineSilently()
+                            publishState(STATE_DISCONNECTED, "Отключено")
+                            stopForegroundCompat();stopSelf();terminateVpnProcess()
+                        }
+                    }
+                    return@Thread
+                }
                 resolveProxySelection(generation)
+            } catch (_: VpnProfileStoreUnavailable) {
+                mainHandler.post { if (generation == sessionGeneration && !stopping) failStorage() }
+                return@Thread
             } catch (e: ProxyProbeException) {
                 failStartFromWorker(generation, e.message ?: "Прокси недоступен")
                 return@Thread
@@ -168,7 +228,10 @@ class ProxyVpnService : VpnService() {
             }
 
             val prepared = try {
-                proxyPrepared.copy(siteExclusions = resolveSiteExclusions())
+                proxyPrepared.copy(siteExclusions = resolveSiteExclusions(), appExclusions = store.getAppExclusions())
+            } catch (_: VpnProfileStoreUnavailable) {
+                mainHandler.post { if (generation == sessionGeneration && !stopping) failStorage() }
+                return@Thread
             } catch (e: Exception) {
                 failStartFromWorker(
                     generation,
@@ -297,10 +360,13 @@ class ProxyVpnService : VpnService() {
                 builder.addDnsServer("198.18.0.1")
             }
             builder.addDisallowedApplication(packageName)
-            store.getAppExclusions().forEach { excludedPackage ->
+            prepared.appExclusions.forEach { excludedPackage ->
                 runCatching { builder.addDisallowedApplication(excludedPackage) }
             }
             builder.establish() ?: error("VpnService.Builder.establish() returned null")
+        } catch (_: VpnProfileStoreUnavailable) {
+            failStorage()
+            return
         } catch (_: Exception) {
             failStartForSession(generation, "Android не смог создать VPN-интерфейс")
             return
@@ -426,7 +492,7 @@ class ProxyVpnService : VpnService() {
 
         for (profile in ordered) {
             mainHandler.post { publishAutoProfileProgress(generation, profile.name) }
-            val resolved = runCatching { store.loadProfile(profile.id) }.getOrNull()
+            val resolved = store.loadProfile(profile.id)
             if (resolved == null) {
                 failures += "${profile.name}: не удалось прочитать профиль"
                 continue
@@ -445,7 +511,7 @@ class ProxyVpnService : VpnService() {
                     }
                 }
                 publishHealth(profile.id, ProxyHealthStatus.AVAILABLE, measured.latencyMs)
-                runCatching { store.setLastAutoProfileId(profile.id) }
+                store.setLastAutoProfileId(profile.id)
                 val failedId = store.getRecentlyFailedProfileId()
                 if (failedId != null && failedId != profile.id &&
                     now - store.getLastFailoverAtMs() <= SWITCH_EVENT_WINDOW_MS
@@ -453,6 +519,8 @@ class ProxyVpnService : VpnService() {
                     publishPoolEvent("switched", profile.id, profile.name, "Auto fallback")
                 }
                 return PreparedProxy(resolved, measured.profile, autoSelection = true, measured.latencyMs)
+            } catch (e: VpnProfileStoreUnavailable) {
+                throw e
             } catch (e: ProxyProbeException) {
                 publishHealth(profile.id, ProxyHealthStatus.UNAVAILABLE, null)
                 failures += "${profile.name}: ${e.message ?: "недоступен"}"
@@ -500,64 +568,68 @@ class ProxyVpnService : VpnService() {
             var backupCursor = 0
             var observedNetworkTransitionSerial = networkTransitionSerial
 
-            while (isSessionActive(generation)) {
-                try {
-                    Thread.sleep(failoverPolicy.tuning.healthIntervalMs)
-                } catch (_: InterruptedException) {
-                    return@Thread
-                }
-                if (!isSessionActive(generation)) return@Thread
-
-                val transitionSerial = networkTransitionSerial
-                if (transitionSerial != observedNetworkTransitionSerial) {
-                    observedNetworkTransitionSerial = transitionSerial
-                    consecutiveFailures = 0
-                }
-
-                if (!failoverPolicy.networkSettled(
-                        SystemClock.elapsedRealtime(),
-                        lastNetworkTransitionElapsedMs,
-                    )
-                ) continue
-
-                val current = synchronized(lock) { activePrepared } ?: prepared
-                val profileId = current.resolved.profile.id
-                publishHealth(profileId, ProxyHealthStatus.CHECKING, null)
-
-                val measured = try {
-                    probe.resolveMeasured(current.selectedProfile, current.resolved.password)
-                } catch (_: Exception) {
-                    null
-                }
-
-                if (measured == null) {
-                    consecutiveFailures += 1
-                    publishHealth(profileId, ProxyHealthStatus.UNAVAILABLE, null)
-                    if (failoverPolicy.failureConfirmed(consecutiveFailures) &&
-                        failoverPolicy.cooldownElapsed(
-                            System.currentTimeMillis(),
-                            store.getLastFailoverAtMs(),
-                        )
-                    ) {
-                        mainHandler.post {
-                            requestAutoHandoff(generation, current, restorationProfile = null)
-                        }
+            try {
+                while (isSessionActive(generation)) {
+                    try {
+                        Thread.sleep(failoverPolicy.tuning.healthIntervalMs)
+                    } catch (_: InterruptedException) {
                         return@Thread
                     }
-                    continue
+                    if (!isSessionActive(generation)) return@Thread
+
+                    val transitionSerial = networkTransitionSerial
+                    if (transitionSerial != observedNetworkTransitionSerial) {
+                        observedNetworkTransitionSerial = transitionSerial
+                        consecutiveFailures = 0
+                    }
+
+                    if (!failoverPolicy.networkSettled(
+                            SystemClock.elapsedRealtime(),
+                            lastNetworkTransitionElapsedMs,
+                        )
+                    ) continue
+
+                    val current = synchronized(lock) { activePrepared } ?: prepared
+                    val profileId = current.resolved.profile.id
+                    publishHealth(profileId, ProxyHealthStatus.CHECKING, null)
+
+                    val measured = try {
+                        probe.resolveMeasured(current.selectedProfile, current.resolved.password)
+                    } catch (_: Exception) {
+                        null
+                    }
+
+                    if (measured == null) {
+                        consecutiveFailures += 1
+                        publishHealth(profileId, ProxyHealthStatus.UNAVAILABLE, null)
+                        if (failoverPolicy.failureConfirmed(consecutiveFailures) &&
+                            failoverPolicy.cooldownElapsed(
+                                System.currentTimeMillis(),
+                                store.getLastFailoverAtMs(),
+                            )
+                        ) {
+                            mainHandler.post {
+                                requestAutoHandoff(generation, current, restorationProfile = null)
+                            }
+                            return@Thread
+                        }
+                        continue
+                    }
+
+                    consecutiveFailures = 0
+                    publishHealth(profileId, ProxyHealthStatus.AVAILABLE, measured.latencyMs)
+
+                    val elapsed = SystemClock.elapsedRealtime()
+                    if (elapsed - lastSecondaryScanElapsed < failoverPolicy.tuning.backupScanIntervalMs) {
+                        continue
+                    }
+                    lastSecondaryScanElapsed = elapsed
+
+                    if (maybeSchedulePrimaryRestore(generation, current)) return@Thread
+                    backupCursor = scanOneBackup(current, backupCursor)
                 }
-
-                consecutiveFailures = 0
-                publishHealth(profileId, ProxyHealthStatus.AVAILABLE, measured.latencyMs)
-
-                val elapsed = SystemClock.elapsedRealtime()
-                if (elapsed - lastSecondaryScanElapsed < failoverPolicy.tuning.backupScanIntervalMs) {
-                    continue
-                }
-                lastSecondaryScanElapsed = elapsed
-
-                if (maybeSchedulePrimaryRestore(generation, current)) return@Thread
-                backupCursor = scanOneBackup(current, backupCursor)
+            } catch (_: VpnProfileStoreUnavailable) {
+                mainHandler.post { if (isSessionActive(generation)) failStorage() }
             }
         }, "APL-auto-health")
 
@@ -579,7 +651,7 @@ class ProxyVpnService : VpnService() {
         if (store.getRestorePolicy() != PrimaryRestorePolicy.RETURN_TO_PRIMARY) return false
         val primaryId = store.getPrimaryProfileId() ?: return false
         if (primaryId == current.resolved.profile.id) return false
-        val primary = runCatching { store.loadProfile(primaryId) }.getOrNull() ?: return false
+        val primary = store.loadProfile(primaryId) ?: return false
 
         publishHealth(primaryId, ProxyHealthStatus.CHECKING, null)
         val measured = runCatching { probe.resolveMeasured(primary.profile, primary.password) }.getOrNull()
@@ -615,7 +687,7 @@ class ProxyVpnService : VpnService() {
         if (candidates.isEmpty()) return 0
         val index = cursor % candidates.size
         val profile = candidates[index]
-        val resolved = runCatching { store.loadProfile(profile.id) }.getOrNull()
+        val resolved = store.loadProfile(profile.id)
             ?: return (index + 1) % candidates.size
 
         publishHealth(profile.id, ProxyHealthStatus.CHECKING, null)
@@ -759,6 +831,34 @@ class ProxyVpnService : VpnService() {
         }
     }
 
+    private fun storageTransition(operation: () -> Unit, complete: () -> Unit) {
+        check(Looper.myLooper() == Looper.getMainLooper())
+        if (storageTransition != null) { failStorage();return }
+        val generation = sessionGeneration
+        val thread = Thread({
+            val success = runCatching { operation() }.isSuccess
+            mainHandler.post {
+                if (generation != sessionGeneration || terminal) return@post
+                storageTransition=null
+                if (success) complete() else failStorage()
+            }
+        },"APL-storage-transition")
+        storageTransition=thread
+        thread.start()
+    }
+
+    private fun finishHandoff() {
+        // Only the successful, generation-checked IPC completion reaches here.
+        if (!restartPermit.issue()) { failStorage();return }
+        // Native runtime exits its process shortly after returning. Do not
+        // stop it while a handoff write is still awaiting acknowledgement.
+        shutdownEngineSilently()
+        val generation=sessionGeneration
+        mainHandler.postDelayed({
+            if (generation == sessionGeneration && !terminal && failoverHandoff) Process.killProcess(Process.myPid())
+        }, PROCESS_HANDOFF_KILL_DELAY_MS)
+    }
+
     private fun requestNetworkHandoff(generation: Long) {
         val proceed = synchronized(lock) {
             if (generation != sessionGeneration || stopping || failoverHandoff || worker?.isAlive != true) {
@@ -779,19 +879,12 @@ class ProxyVpnService : VpnService() {
         publishState(STATE_CONNECTING, "Сеть изменилась · переподключаем VPN…")
 
         stopAutoMonitor()
-        runCatching { engine.stop() }
-        synchronized(lock) {
-            tunFd?.runCatching { close() }
-            tunFd = null
-            worker = null
-        }
 
         // tun2proxy keeps long-lived upstream sockets that cannot migrate to a
         // replacement Wi-Fi/cellular network. Recreate only the isolated :vpn
         // process so fresh sockets are opened on the new physical carrier while
         // preserving Android's existing VPN permission grant.
-        store.markVpnProcessRestartPending()
-        mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, PROCESS_HANDOFF_KILL_DELAY_MS)
+        storageTransition({ store.markVpnProcessRestartPending() }, ::finishHandoff)
     }
 
     private fun requestAutoHandoff(
@@ -813,17 +906,6 @@ class ProxyVpnService : VpnService() {
         }
         if (!proceed) return
 
-        val now = System.currentTimeMillis()
-        if (restorationProfile == null) {
-            val profile = current.resolved.profile
-            publishHealth(profile.id, ProxyHealthStatus.UNAVAILABLE, null)
-            store.markRecentlyFailedProfile(profile.id, now)
-            publishPoolEvent("proxy unavailable", profile.id, profile.name, "confirmed health failure")
-        } else {
-            store.clearRecentlyFailedProfile()
-            publishPoolEvent("restored", restorationProfile.id, restorationProfile.name, "primary recovered")
-        }
-        store.setLastFailoverAtMs(now)
         publishState(
             STATE_CONNECTING,
             if (restorationProfile == null) "Авто: переключаемся на резервный прокси…"
@@ -831,19 +913,25 @@ class ProxyVpnService : VpnService() {
         )
 
         stopAutoMonitor()
-        runCatching { engine.stop() }
-        synchronized(lock) {
-            tunFd?.runCatching { close() }
-            tunFd = null
-            worker = null
-        }
 
         // Do not call stopSelf(): START_STICKY keeps this VpnService in the
         // started state. Android recreates a killed sticky foreground service
         // even when a fresh background start would otherwise be restricted.
         // The new :vpn process re-runs preflight and selects the next Auto candidate.
-        store.markVpnProcessRestartPending()
-        mainHandler.postDelayed({ Process.killProcess(Process.myPid()) }, PROCESS_HANDOFF_KILL_DELAY_MS)
+        storageTransition({
+            val now=System.currentTimeMillis()
+            if (restorationProfile == null) {
+                val profile=current.resolved.profile
+                publishHealth(profile.id,ProxyHealthStatus.UNAVAILABLE,null)
+                store.markRecentlyFailedProfile(profile.id,now)
+                publishPoolEvent("proxy unavailable",profile.id,profile.name,"confirmed health failure")
+            } else {
+                store.clearRecentlyFailedProfile()
+                publishPoolEvent("restored",restorationProfile.id,restorationProfile.name,"primary recovered")
+            }
+            store.setLastFailoverAtMs(now)
+            store.markVpnProcessRestartPending()
+        }, ::finishHandoff)
     }
 
     private fun publishHealth(
@@ -929,36 +1017,28 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun stopTunnel(origin: TunnelStopOrigin) {
-        store.clearVpnProcessRestartPending()
-        stopAutoMonitor()
-        val probeThread = synchronized(lock) {
-            stopping = true
-            sessionGeneration += 1
-            val currentProbe = preflightWorker
-            preflightWorker = null
-            activePrepared = null
-            currentProbe
+        if (terminal) return
+        if (!restartPermit.discard()) { failStorage();return }
+        // Do not send a second ambiguous write while an older transition is in flight.
+        if (storageTransition != null || preflightWorker != null) {
+            failStorage()
+            return
         }
-        probeThread?.interrupt()
-
         val statePlan = TunnelStopStatePolicy.plan(origin)
-        // System VPN takeover can terminate this service/process during cleanup.
-        // Publish the terminal state first so the default-process UI never keeps
-        // a durable DISCONNECTING latch if Android revokes APL for another VPN.
-        publishState(statePlan.stateBeforeCleanup, statePlan.detailBeforeCleanup)
-
-        runCatching { engine.stop() }
+        publishState(statePlan.stateBeforeCleanup,statePlan.detailBeforeCleanup)
+        stopAutoMonitor()
         synchronized(lock) {
-            tunFd?.runCatching { close() }
-            tunFd = null
-            worker = null
+            stopping=true
+            sessionGeneration+=1
+            activePrepared=null
         }
-        if (statePlan.publishDisconnectedAfterCleanup) {
-            publishState(STATE_DISCONNECTED, "Отключено")
+        storageTransition({ store.clearVpnProcessRestartPending() }) {
+            terminal=true
+            stopSelf()
+            shutdownEngineSilently()
+            if (statePlan.publishDisconnectedAfterCleanup) publishState(STATE_DISCONNECTED,"Отключено")
+            stopForegroundCompat();terminateVpnProcess()
         }
-        stopForegroundCompat()
-        stopSelf()
-        terminateVpnProcess()
     }
 
     private fun shutdownEngineSilently() {
@@ -980,15 +1060,28 @@ class ProxyVpnService : VpnService() {
         }
     }
 
-    private fun failStart(message: String) {
-        store.clearVpnProcessRestartPending()
-        publishState(STATE_ERROR, message)
-        stopForegroundCompat()
+    private fun failStorage() {
+        // No subsequent IPC writes: the failed write may already have committed.
+        if (terminal) return
+        terminal=true
+        store.invalidate()
+        restartPermit.discard()
+        storageTransition=null
+        publishState(STATE_ERROR, getString(R.string.managed_vpn_unavailable))
         stopSelf()
-        // The VPN process owns its own SharedPreferences instance. Kill it after
-        // a failed preflight so the next connect starts fresh and reads any
-        // active-profile change committed by the UI process.
+        shutdownEngineSilently()
+        stopForegroundCompat()
         terminateVpnProcess()
+    }
+
+    private fun failStart(message: String) {
+        if (terminal) return
+        shutdownEngineSilently()
+        storageTransition({ store.clearVpnProcessRestartPending() }) {
+            terminal=true
+            publishState(STATE_ERROR,message)
+            stopForegroundCompat();stopSelf();terminateVpnProcess()
+        }
     }
 
     private fun terminateVpnProcess() {
@@ -1086,6 +1179,7 @@ class ProxyVpnService : VpnService() {
         val autoSelection: Boolean,
         val latencyMs: Long,
         val siteExclusions: SiteExclusionPlan = SiteExclusionPlan.EMPTY,
+        val appExclusions: List<String> = emptyList(),
     )
 
     companion object {
