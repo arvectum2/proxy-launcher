@@ -1215,3 +1215,5 @@ Do not substitute CI for physical App Control/Astra/РЕД ОС/mobile-device ev
 
 
 - [x] APL-IOS-030-NATIVE-WAN-HANDOFF: **CLOSED / DEFERRED by owner 25.11.2026**. No WAN server available or planned; not a release blocker for current scope. Physical native WAN/handoff NOT TESTED; offline 440 Swift/12 Python and unsigned ARM64 PASS; earlier legacy smoke is not native security evidence. Reopen on user complaints or suitable controlled infrastructure. No VPS, port exposure, seamless handoff or universal no-leak claim. [Protocol](APL_IOS_030_WAN_HANDOFF_QA_2026-11-25.md).
+
+Android aa8e520b: independent live authority death during active native VPN and bounded main-thread busy refusal PASS on API36. Final network suite 121 assertions / 13 modes, 2 seed setup assertions and independent observer 6 checks; 117 JVM/71 Python. Prior exact 103138f7 CI 15/15. New exact CI pending. Owner prioritizes Windows PR401; Android activation false, remaining emulator external TLS/DNS/default routing/other protocols, visual/linguistic and physical acceptance gates open. No release.
