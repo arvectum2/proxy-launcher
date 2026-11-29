@@ -19,6 +19,7 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import android.provider.Settings
 import java.net.InetAddress
 import ru.arvectum.proxylauncher.MainActivity
 import ru.arvectum.proxylauncher.R
@@ -51,6 +52,7 @@ class ProxyVpnService : VpnService() {
     private val failoverPolicy = FailoverPolicy()
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var store: VpnProfileStore
+    private lateinit var restartPermit: TunnelRestartPermit
     private var profileGateStatus = ManagedCrashGate.Status.UNAVAILABLE
     private var tunFd: ParcelFileDescriptor? = null
     private var worker: Thread? = null
@@ -76,6 +78,9 @@ class ProxyVpnService : VpnService() {
             .getOrDefault(ManagedCrashGate.Status.UNAVAILABLE)
         if (profileGateStatus == ManagedCrashGate.Status.ACQUIRED) {
             store = VpnProfileStore(this)
+            restartPermit = TunnelRestartPermit(noBackupFilesDir.toPath(),
+                { Settings.Global.getInt(contentResolver,Settings.Global.BOOT_COUNT,-1) },
+                SystemClock::elapsedRealtime,Process.myPid(),Process.getStartElapsedRealtime())
             engine = Tun2ProxyEngineAdapter()
         }
     }
@@ -122,6 +127,7 @@ class ProxyVpnService : VpnService() {
         if (profileGateStatus == ManagedCrashGate.Status.ACQUIRED) {
             terminal=true
             store.invalidate()
+            restartPermit.discard()
             storageTransition=null
             shutdownEngineSilently()
             stopForegroundCompat()
@@ -153,9 +159,9 @@ class ProxyVpnService : VpnService() {
             hasActivePrepared = snapshot.prepared != null,
         )
         when (action) {
-            TunnelServiceReconcileAction.START_TUNNEL -> startTunnel()
+            TunnelServiceReconcileAction.START_TUNNEL -> startTunnel(sticky = true)
             TunnelServiceReconcileAction.REPORT_CONNECTED -> {
-                snapshot.prepared?.let(::publishConnectedState) ?: startTunnel()
+                snapshot.prepared?.let(::publishConnectedState) ?: startTunnel(sticky = true)
             }
             TunnelServiceReconcileAction.REPORT_CONNECTING -> {
                 val detail = if (snapshot.stopping || snapshot.failoverHandoff) {
@@ -179,6 +185,17 @@ class ProxyVpnService : VpnService() {
         }
 
         startForegroundCompat("Проверяем прокси…")
+        // An explicit request invalidates any old permit. A fresh automatic
+        // start (including UI reconcile) requires a different process's permit.
+        // Do not let the uncertain database flag authorize a restart alone.
+        if (explicit && !restartPermit.discard()) { failStorage();return }
+        if (!explicit && (!sticky || !restartPermit.consume())) {
+            terminal=true
+            store.invalidate()
+            publishState(STATE_DISCONNECTED,"Отключено")
+            stopSelf();stopForegroundCompat();terminateVpnProcess()
+            return
+        }
         publishState(STATE_CONNECTING, "Проверяем прокси…")
 
         val thread = Thread({
@@ -831,6 +848,8 @@ class ProxyVpnService : VpnService() {
     }
 
     private fun finishHandoff() {
+        // Only the successful, generation-checked IPC completion reaches here.
+        if (!restartPermit.issue()) { failStorage();return }
         // Native runtime exits its process shortly after returning. Do not
         // stop it while a handoff write is still awaiting acknowledgement.
         shutdownEngineSilently()
@@ -999,6 +1018,7 @@ class ProxyVpnService : VpnService() {
 
     private fun stopTunnel(origin: TunnelStopOrigin) {
         if (terminal) return
+        if (!restartPermit.discard()) { failStorage();return }
         // Do not send a second ambiguous write while an older transition is in flight.
         if (storageTransition != null || preflightWorker != null) {
             failStorage()
@@ -1045,6 +1065,7 @@ class ProxyVpnService : VpnService() {
         if (terminal) return
         terminal=true
         store.invalidate()
+        restartPermit.discard()
         storageTransition=null
         publishState(STATE_ERROR, getString(R.string.managed_vpn_unavailable))
         stopSelf()

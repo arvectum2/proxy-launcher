@@ -99,6 +99,16 @@ if service_fixture:
                     }""")
     ipc_copy.write_text(ipc)
     ipc_source=ipc_copy
+    guard='        if (!restartPermit.issue()) { failStorage();return }'
+    assert source.count(guard)==1
+    source=source.replace(guard,guard+"""
+        if(filesDir.resolve("fault-after-permit").exists()) {
+            check(packageName=="ru.arvectum.apl.acceptance")
+            check(filesDir.resolve("fault-after-permit").delete())
+            filesDir.resolve("ack-killed-pid").writeText(Process.myPid().toString())
+            Process.killProcess(Process.myPid())
+            return
+        }""")
     copied.write_text(source)
     tunnel_sources=[p for p in tunnel_sources if p!=original]+[copied]
 

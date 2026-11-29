@@ -100,4 +100,22 @@ class RuntimeIpcContract(unittest.TestCase):
         fail=VPN.split('private fun failStorage()',1)[1].split('private fun failStart',1)[0]
         self.assertLess(fail.index('stopSelf()'),fail.index('shutdownEngineSilently()'))
 
+    def test_automatic_restart_requires_independent_one_shot_permit(self):
+        permit=(BASE/'tunnel/TunnelRestartPermit.kt').read_text()
+        self.assertIn('StandardOpenOption.CREATE_NEW',permit)
+        self.assertIn('if(!discard() || bytes==null) return false',permit)
+        self.assertIn('boot()==b',permit)
+        self.assertIn('priorPid!=pid',permit)
+        self.assertIn('issued<=started',permit)
+        self.assertIn('MAX_AGE_MS=90_000L',permit)
+        self.assertIn('Settings.Global.BOOT_COUNT',VPN)
+        self.assertIn('!restartPermit.consume()',VPN)
+        self.assertIn('!restartPermit.issue()',VPN)
+        self.assertIn('TunnelServiceReconcileAction.START_TUNNEL -> startTunnel(sticky = true)',VPN)
+        self.assertLess(VPN.index('!restartPermit.consume()'),VPN.index('store.consumeVpnProcessRestartPending()'))
+        probe=(ANDROID/'tools/managed-acceptance/NativeServiceProbe.kt').read_text()
+        self.assertIn('Process.killProcess(firstPid)',probe)
+        self.assertIn('service_abrupt_unacknowledged_denied',probe)
+        self.assertIn('service_unacknowledged_reconcile_denied',probe)
+
 if __name__=='__main__': unittest.main()

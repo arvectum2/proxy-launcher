@@ -80,7 +80,7 @@ class NativeServiceProbe:Instrumentation() {
             while(VpnService.prepare(a)!=null && SystemClock.elapsedRealtime()<consentDeadline) Thread.sleep(100)
             check(VpnService.prepare(a)==null);report.putString("service_consent","PASS")
             stage="loopback_proxy"
-            val local=ServerSocket(0,2,InetAddress.getByName("127.0.0.1"));server=local;local.soTimeout=55000
+            val local=ServerSocket(0,2,InetAddress.getByName("127.0.0.1"));server=local;local.soTimeout=if(phase=="abrupt" || phase=="ackkill") 150000 else 55000
             val proxyError=AtomicReference<String?>();val proxyDone=CountDownLatch(1)
             val backupAccepts=java.util.concurrent.atomic.AtomicInteger()
             thread(isDaemon=true,name="synthetic-loopback-proxy") {
@@ -107,10 +107,12 @@ class NativeServiceProbe:Instrumentation() {
             val items=listOf(ImportedProxy("managed.invalid",8081,ProxyType.HTTP,"fixture","synthetic","Z managed"))
             val reconnect=phase=="reconnect"
             val beforeAdmission=phase=="livebefore"
-            val afterCommit=phase=="liveafter"
+            val abrupt=phase=="abrupt"
+            val afterCommit=phase=="liveafter" || abrupt
             val stalled=beforeAdmission || afterCommit
             val fault=phase=="livefault" || reconnect || stalled
-            val live=phase=="live" || fault
+            val ackKill=phase=="ackkill"
+            val live=phase=="live" || ackKill || fault
             val auto=phase=="auto" || live
             val rejected=CountDownLatch(1)
             val primaryPayload=CountDownLatch(1)
@@ -149,7 +151,7 @@ class NativeServiceProbe:Instrumentation() {
                 if(auto) store.saveProfile(primary,null,false)
                 store.setPrimaryProfileId(primary.id);store.setActiveProfile(profile.id)
                 if(auto) store.setAutoProfileSelection(true)
-                if(phase=="pending") store.markVpnProcessRestartPending()
+                if(phase=="pending" || phase=="unacknowledged") store.markVpnProcessRestartPending()
                 review=store.prepareManagedRefresh(catalog,catalog.managedFetchInput(source)!!,items,profile.id){true}
             }
             check(review!=null)
@@ -174,8 +176,21 @@ class NativeServiceProbe:Instrumentation() {
             c.registerReceiver(sr,IntentFilter(ProxyVpnService.ACTION_STATE),Context.RECEIVER_NOT_EXPORTED)
             val disk=ManagedPreferenceDiskVerifier(c.dataDir.toPath().resolve("shared_prefs/apl_mobile_profiles_v1.xml"))
             val initial=disk.readVerified()
-            if(phase=="pending") check(initial["vpn_process_restart_pending"]==true)
+            if(phase=="pending" || phase=="unacknowledged") check(initial["vpn_process_restart_pending"]==true)
             else check("vpn_process_restart_pending" !in initial)
+            if(phase=="unacknowledged") {
+                stage="unacknowledged_reconcile"
+                onMain {c.startForegroundService(Intent(c,service).setAction(ProxyVpnService.ACTION_RECONCILE))}
+                waitUntil("Unauthorized reconcile did not stop"){
+                    state.get()==ProxyVpnService.STATE_DISCONNECTED &&
+                        manager.runningAppProcesses?.none {it.processName==c.packageName+":vpn"}==true
+                }
+                check(backupAccepts.get()==0 && disk.matches(initial))
+                check(!c.noBackupFilesDir.resolve("vpn-restart-permit-v1").exists())
+                gate.acquire().lease!!.use {check(it.isHeld())}
+                report.putString("service_unacknowledged_reconcile_denied","PASS")
+                report.putString("result","PASS");finish(0,report);return
+            }
             stage="connect"
             onMain { c.startForegroundService(Intent(c,service).setAction(ProxyVpnService.ACTION_CONNECT)) };started=true
             waitUntil("Service connect timeout"){state.get()==ProxyVpnService.STATE_CONNECTED || state.get()==ProxyVpnService.STATE_ERROR}
@@ -240,7 +255,36 @@ class NativeServiceProbe:Instrumentation() {
                     afterCommit -> "fault-after-commit-stall"
                     else -> "fault-after-mark"
                 }).writeText("enabled")
+                if(ackKill) c.filesDir.resolve("fault-after-permit").writeText("enabled")
                 primaryServer!!.close()
+                if(abrupt) {
+                    stage="abrupt_before_ack"
+                    waitUntil("Provider did not commit",45000) {c.filesDir.resolve("stall-at").exists()}
+                    val raw=disk.readVerified()
+                    check(raw["vpn_process_restart_pending"]==true)
+                    check(!c.noBackupFilesDir.resolve("vpn-restart-permit-v1").exists())
+                    check(!c.filesDir.resolve("stall-returned").exists())
+                    Process.killProcess(firstPid)
+                    waitUntil("Sticky recovery not denied",100000) {
+                        state.get()==ProxyVpnService.STATE_DISCONNECTED &&
+                            manager.runningAppProcesses?.none {it.processName==c.packageName+":vpn"}==true
+                    }
+                    started=false
+                    check(c.filesDir.resolve("stall-returned").exists())
+                    check(c.filesDir.resolve("fault-attempts").readLines()==listOf("markRestart"))
+                    check(disk.matches(raw) && backupAccepts.get()==0)
+                    check(!c.noBackupFilesDir.resolve("vpn-restart-permit-v1").exists())
+                    waitUntil("Missing exit records") {
+                        val exits=manager.getHistoricalProcessExitReasons(c.packageName,0,20).filter {
+                            it.timestamp>=begun && it.processName==c.packageName+":vpn"
+                        }
+                        exits.any {it.pid==firstPid} && exits.any {it.pid!=firstPid}
+                    }
+                    gate.acquire().lease!!.use {check(it.isHeld())}
+                    report.putString("service_abrupt_unacknowledged_denied","PASS")
+                    report.putString("service_abrupt_durable_state_preserved","PASS")
+                    report.putString("result","PASS");finish(0,report);return
+                }
                 if(fault) {
                     stage="uncertain_handoff"
                     waitUntil("No terminal IPC failure",45000) {
@@ -302,7 +346,7 @@ class NativeServiceProbe:Instrumentation() {
                     report.putString("service_explicit_reconnect","PASS")
                 } else {
                 stage="live_handoff"
-                waitUntil("Sticky VPN handoff did not complete",45000) {
+                waitUntil("Sticky VPN handoff did not complete",if(ackKill) 85000 else 45000) {
                     state.get()==ProxyVpnService.STATE_CONNECTED && detail.get().contains(profile.name) &&
                         manager.runningAppProcesses?.any {it.processName==c.packageName+":vpn" && it.pid!=firstPid}==true
                 }
@@ -311,6 +355,11 @@ class NativeServiceProbe:Instrumentation() {
                 check(store.getLastAutoProfileId()==profile.id && store.getPrimaryProfileId()==primary.id)
                 val after=disk.readVerified()
                 check(after["vpn_process_restart_pending"]==false)
+                check(!c.noBackupFilesDir.resolve("vpn-restart-permit-v1").exists())
+                if(ackKill) {
+                    check(c.filesDir.resolve("ack-killed-pid").readText().toInt()==firstPid)
+                    report.putString("service_acknowledged_abrupt_handoff","PASS")
+                }
                 check(after["profile.fixture-ordinary.host"]=="127.0.0.1")
                 check(after==edited+mapOf("last_auto_profile_id" to profile.id,
                     "pool_recently_failed_profile_id" to primary.id,
