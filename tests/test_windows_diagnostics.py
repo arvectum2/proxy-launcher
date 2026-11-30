@@ -30,6 +30,9 @@ class FakeCore:
     def install_dir(self):
         return str(self.root / "install")
 
+    def runtime_dir(self):
+        return str(self.root)
+
     def data_dir(self):
         return str(self.root)
 

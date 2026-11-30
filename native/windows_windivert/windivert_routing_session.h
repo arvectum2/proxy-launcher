@@ -30,6 +30,8 @@ public:
         PSID caller_sid,
         std::string* error);
 
+    bool StatusForCaller(const ServiceRequest& request, PSID caller_sid, std::string* error);
+
     bool RestoreForCaller(
         const ServiceRequest& request,
         PSID caller_sid,
@@ -71,6 +73,7 @@ private:
     mutable std::mutex ports_mutex_;
     std::condition_variable ports_condition_;
     std::atomic<bool> stop_{false};
+    std::atomic<bool> io_failed_{false};
     HANDLE socket_handle_ = INVALID_HANDLE_VALUE;
     HANDLE network_handle_ = INVALID_HANDLE_VALUE;
     HANDLE proxy_process_ = nullptr;

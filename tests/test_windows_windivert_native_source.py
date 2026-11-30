@@ -73,3 +73,14 @@ def test_session_is_tcp_loopback_bounded_and_fail_safe():
     assert "IsDirectPort(ipv6, destination)" in source
     assert "WinDivertHelperCalcChecksums(" in source
     assert "WinDivertSend(" in source
+
+
+def test_status_is_read_only_bound_to_live_session_and_caller():
+    session = _read("windivert_routing_session.cpp")
+    status = session.split("bool RoutingSession::StatusForCaller(", 1)[1].split("bool RoutingSession::RestoreForCaller(", 1)[0]
+    for anchor in ("state_mutex_", "StoredSidEquals(caller_sid_, caller_sid)",
+                   "request.session_id == session_id_", "request.plan_digest == plan_digest_",
+                   "WaitForSingleObject(proxy_process_, 0) == WAIT_TIMEOUT", "!io_failed_.load()"):
+        assert anchor in status
+    assert "StopLocked(" not in status and "Apply(" not in status
+    assert "io_failed_.store(true)" in session

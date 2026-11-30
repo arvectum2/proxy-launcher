@@ -258,6 +258,13 @@ def _engine_proxy_check(snapshot):
     running = bool(proxy_state.get("engine_running"))
     enabled = bool(proxy_state.get("system_proxy_enabled"))
     details = {"engine_running": running, "system_proxy_enabled": enabled}
+    routing_health = proxy_state.get("application_routing_health")
+    if routing_health is not None:
+        details["application_routing_health"] = routing_health
+    if routing_health == "degraded":
+        return _check("state.engine_proxy", FAIL,
+                      "WinDivert application exclusions are not verified", details,
+                      "Restore network settings and reconnect; exclusion routing may be lost.")
     if enabled and not running:
         return _check(
             "state.engine_proxy", FAIL,

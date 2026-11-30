@@ -349,8 +349,13 @@ bool ParseServiceRequest(
         }
         return false;
     }
+    if (cursor.ExpectText("{\"command\":\"status\",\"owned_resources\":")) {
+        request->command = ServiceCommand::kStatus;
+        return ParseOwnedResources(&cursor) && ParseProtocolAndSession(&cursor, request);
+    }
+    Cursor restore_cursor(data, size);
     request->command = ServiceCommand::kRestore;
-    if (ParseRestore(&cursor, request)) {
+    if (ParseRestore(&restore_cursor, request)) {
         return true;
     }
     if (error != nullptr) {
@@ -373,7 +378,8 @@ std::string BuildServiceResponse(
         response += ",";
     }
     response += "\"command\":\"";
-    response += restore ? "restore" : "apply_plan";
+    response += request.command == ServiceCommand::kStatus ? "status" :
+        (restore ? "restore" : "apply_plan");
     response += "\",\"plan_digest\":\"";
     response += request.plan_digest;
     response += "\",\"protocol_version\":";

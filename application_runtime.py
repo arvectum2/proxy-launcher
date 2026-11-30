@@ -15,6 +15,7 @@ _CORE: ModuleType | None = None
 
 MACOS_RESUME_POLL_SECONDS = 1.0
 WINDOWS_PAC_POLL_SECONDS = 20.0
+WINDOWS_ROUTING_POLL_SECONDS = 2.0
 MACOS_RESUME_GAP_SECONDS = 5.0
 MACOS_RESUME_SETTLE_SECONDS = 2.0
 
@@ -52,12 +53,29 @@ def _ensure_local_files():
 
 
 
-def _run_proxy_loop(proxy):
+def _run_proxy_loop(proxy, routing_controller=None):
     """Wait for shutdown and refresh an owned macOS route after long suspension gaps."""
     if sys.platform == "win32":
         core = _core()
         last_foreign = False
-        while not proxy._stop.wait(WINDOWS_PAC_POLL_SECONDS):
+        route_lost = False
+        interval = WINDOWS_ROUTING_POLL_SECONDS if routing_controller else WINDOWS_PAC_POLL_SECONDS
+        next_pac = time.monotonic() + WINDOWS_PAC_POLL_SECONDS
+        while not proxy._stop.wait(interval):
+            if routing_controller is not None and not route_lost:
+                if not routing_controller.session_verified():
+                    route_lost = True
+                    try:
+                        routing_controller.mark_lost()
+                    except Exception as exc:
+                        core.structured_log("WinDivert loss journal update failed",
+                                            level="ERROR", event="routing.windows.loss_persist_failed",
+                                            error_type=type(exc).__name__)
+                    core.structured_log("WinDivert exclusions are not verified; restore and reconnect",
+                                        level="ERROR", event="routing.windows.session_lost")
+            if routing_controller is not None and time.monotonic() < next_pac:
+                continue
+            next_pac = time.monotonic() + WINDOWS_PAC_POLL_SECONDS
             try:
                 if core.system_proxy_enabled():
                     last_foreign = False
@@ -169,6 +187,15 @@ def _activate_windows_application_routing(proxy, settings, identities):
         proxy_pid=os.getpid(),
         direct_listener_port=int(direct_port),
     )
+    # The apply acknowledgement is not a live-session readback. Do not
+    # enable the system proxy if the native service cannot confirm it.
+    if not controller.session_verified():
+        try:
+            controller.mark_lost()
+            controller.restore()
+        except Exception:
+            pass  # Keep recovery ownership on any ambiguous cleanup.
+        raise RuntimeError("WinDivert application routing is not verified")
     return controller
 
 
@@ -187,6 +214,11 @@ def _cmd_start():
     # Existing/ambiguous listener state must be checked before restoring old
     # routing or allocating a new engine. Never adopt an unverified PAC owner.
     if core.is_running():
+        if core.is_windows():
+            from windows_windivert_controller import routing_session_health
+            if routing_session_health(core, True) == "degraded":
+                print("Windows application exclusions are unverified; restore and reconnect")
+                return 1
         core._log("already running, enabling system proxy")
         return 0 if core.enable_system_proxy() else 1
     if core.is_windows() and core.proxy_listener_active():
@@ -263,7 +295,7 @@ def _cmd_start():
     print("proxy started")
     cleanup_ok = True
     try:
-        _run_proxy_loop(proxy)
+        _run_proxy_loop(proxy, routing_controller)
     except KeyboardInterrupt:
         pass
     finally:
@@ -355,6 +387,10 @@ def _cmd_status():
         print("exceptions: %d domains" % len(core.load_no_proxy()))
     else:
         print("STOPPED")
+    if core.is_windows():
+        from windows_windivert_controller import routing_session_health
+        health = routing_session_health(core, core.is_running())
+        print("application exclusions: %s" % health)
 
 
 def main():

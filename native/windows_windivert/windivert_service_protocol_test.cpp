@@ -111,6 +111,25 @@ int main() {
             std::string::npos,
         "restore removed") && ok;
 
+    std::string status_json = RestoreJson();
+    status_json.replace(status_json.find("restore"), 7, "status");
+    ServiceRequest status{};
+    ok = Expect(Parse(status_json, &status), "status parse") && ok;
+    ok = Expect(status.command == ServiceCommand::kStatus, "status command") && ok;
+    const std::string status_ok = BuildServiceResponse(status, true, nullptr, false, false);
+    ok = Expect(status_ok.find("\"command\":\"status\"") != std::string::npos,
+                "status response identity") && ok;
+    ok = Expect(status_ok.find("\"applied_resources\":") != std::string::npos,
+                "status response resources") && ok;
+    const std::string status_bad = BuildServiceResponse(status, false, "unverified", false, false);
+    ok = Expect(status_bad.find("\"status\":\"error\"") != std::string::npos &&
+                status_bad.find("\"applied_resources\":") == std::string::npos,
+                "failed status has no applied resources") && ok;
+    ServiceRequest invalid_status{};
+    ok = Expect(!Parse(status_json + "x", &invalid_status), "reject trailing status bytes") && ok;
+    ok = Expect(!Parse(status_json.substr(0, status_json.size()-1), &invalid_status),
+                "reject truncated status") && ok;
+
     std::string wrong_resource = ApplyJson();
     const std::string expected =
         "Arvectum.ProxyLauncher.WinDivert.SocketTracker";

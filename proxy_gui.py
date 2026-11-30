@@ -1089,13 +1089,22 @@ LEGACY_ORPHANED_PAC_DIAGNOSTIC = tr("ОБНАРУЖЕН СТАРЫЙ PAC ARVECTU
 
 
 def _final_status_view(running, enabled, pending, orphaned_pac, stale_proxy,
-                       platform_label="Windows", transport_health=None):
+                       platform_label="Windows", transport_health=None, routing_health=None):
     """Return the user-facing final state for the launcher.
 
     Single-instance activation keeps low-level engine/PAC details out of the primary status
     label and makes every stable state answer two questions: what is happening
     now, and what (if anything) the user should do next.
     """
+    if routing_health == "degraded":
+        return {
+            "key": "routing_degraded",
+            "label": tr("Application exclusions unverified"),
+            "color": MINT_LIGHT,
+            "hint": tr("WinDivert exclusions may not be active. Restore network settings and reconnect."),
+            "can_on": False, "can_off": bool(running), "can_check": True,
+            "restore_primary": True, "show_orphan_action": False,
+        }
     if running and enabled and transport_health in ("unavailable", "degraded", "unknown"):
         messages = {
             "unavailable": (
@@ -1752,7 +1761,12 @@ class Launcher:
         if not running and not pending and not orphaned_pac:
             stale_proxy = core.stale_system_proxy()
 
+        routing_health = None
+        if os.name == "nt":
+            from windows_windivert_controller import routing_session_health
+            routing_health = routing_session_health(core, running)
         view = _final_status_view(
+            routing_health=routing_health,
             running=running,
             enabled=enabled,
             pending=pending,

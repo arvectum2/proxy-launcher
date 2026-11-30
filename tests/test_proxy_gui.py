@@ -687,6 +687,13 @@ class FinalStatusUxTests(unittest.TestCase):
         self.assertTrue(view["can_check"])
         self.assertIn("Windows", view["hint"])
 
+    def test_routing_loss_overrides_green_pac_status(self):
+        view = self.status(running=True, enabled=True, routing_health="degraded")
+        self.assertEqual(view["key"], "routing_degraded")
+        self.assertTrue(view["restore_primary"])
+        self.assertFalse(view["can_on"])
+        self.assertTrue(view["can_check"])
+
     def test_engine_only_state_avoids_internal_pac_jargon_in_primary_label(self):
         view = self.status(running=True, enabled=False)
         self.assertEqual(view["key"], "engine_only")

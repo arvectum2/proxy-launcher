@@ -162,6 +162,12 @@ def build_restore_request(*, session_id: str, plan_digest: str):
     }
 
 
+def build_status_request(*, session_id: str, plan_digest: str):
+    request = build_restore_request(session_id=session_id, plan_digest=plan_digest)
+    request["command"] = "status"
+    return request
+
+
 def validate_service_response(
     response: Mapping[str, object],
     *,

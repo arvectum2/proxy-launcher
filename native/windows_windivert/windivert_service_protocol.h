@@ -13,6 +13,7 @@ inline constexpr std::size_t kMaxApplications = 128;
 enum class ServiceCommand {
     kApplyPlan,
     kRestore,
+    kStatus,
 };
 
 struct ApplicationSpec {

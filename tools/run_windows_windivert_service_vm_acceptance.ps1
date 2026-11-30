@@ -107,6 +107,22 @@ function Run-RoutingCase {
         $applyResponse = $applyText | ConvertFrom-Json
         if ([string]$applyResponse.status -cne 'ok' -or [string]$applyResponse.command -cne 'apply_plan' -or @($applyResponse.applied_resources).Count -ne 2) { throw ('service apply failed: ' + $applyText) }
         Report ('ARVECTUM_WINDIVERT_SERVICE_APPLY PASS family=' + $Family)
+        $statusRequest = '{"command":"status","owned_resources":["Arvectum.ProxyLauncher.WinDivert.SocketTracker","Arvectum.ProxyLauncher.WinDivert.NetworkTranslator"],"plan_digest":"' + $planDigest + '","protocol_version":1,"session_id":"' + $sessionId + '"}'
+        $status = Invoke-RoutingPipe -Json $statusRequest | ConvertFrom-Json
+        $expected = @('Arvectum.ProxyLauncher.WinDivert.SocketTracker','Arvectum.ProxyLauncher.WinDivert.NetworkTranslator')
+        if ($status.status -cne 'ok' -or $status.command -cne 'status' -or
+            $status.session_id -cne $sessionId -or $status.plan_digest -cne $planDigest -or
+            @($status.applied_resources).Count -ne 2 -or
+            @(Compare-Object $expected @($status.applied_resources)).Count -ne 0) { throw 'active session status not verified' }
+        foreach ($foreignRequest in @(
+            $statusRequest.Replace($sessionId, [guid]::NewGuid().ToString().ToLowerInvariant()),
+            $statusRequest.Replace($planDigest, ('0' * 64))
+        )) {
+            $foreign = Invoke-RoutingPipe -Json $foreignRequest | ConvertFrom-Json
+            if ($foreign.status -cne 'error' -or $null -ne $foreign.applied_resources) { throw 'foreign status was not rejected' }
+        }
+        Report ('ARVECTUM_WINDIVERT_SERVICE_STATUS PASS family=' + $Family + ' active=true foreign=rejected')
+
         $client = Start-Process -FilePath $Smoke -ArgumentList @('client',$ProxyPort,$Family) -RedirectStandardOutput (Join-Path $ArtifactRoot ($prefix + '-client.log')) -RedirectStandardError (Join-Path $ArtifactRoot ($prefix + '-client.err')) -Wait -PassThru
         $clientText = Get-Content (Join-Path $ArtifactRoot ($prefix + '-client.log')) -Raw
         if ($clientText -notmatch 'CLIENT_RESULT=DIRECT') { throw ('service-selected ' + $Family + ' client did not reach DIRECT listener') }
@@ -116,6 +132,10 @@ function Run-RoutingCase {
         $restoreResponse = $restoreText | ConvertFrom-Json
         if ([string]$restoreResponse.status -cne 'ok' -or [string]$restoreResponse.command -cne 'restore' -or @($restoreResponse.removed_resources).Count -ne 2 -or @($restoreResponse.remaining_owned_resources).Count -ne 0) { throw ('service restore failed: ' + $restoreText) }
         Report ('ARVECTUM_WINDIVERT_SERVICE_RESTORE PASS family=' + $Family + ' removed=2 remaining=0')
+        $inactive = Invoke-RoutingPipe -Json $statusRequest | ConvertFrom-Json
+        if ($inactive.status -cne 'error' -or $null -ne $inactive.applied_resources) { throw 'restored session still claimed active' }
+        Report ('ARVECTUM_WINDIVERT_SERVICE_STATUS PASS family=' + $Family + ' restored=inactive')
+
     } finally {
         Stop-TestProcess $direct
         Stop-TestProcess $proxy

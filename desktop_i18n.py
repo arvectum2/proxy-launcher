@@ -38077,3 +38077,15 @@ CATALOGS = {'ar': {'\n\nLauncher оставлен открытым из теку
              'неизвестно': '未知',
              'но прокси-процесс уже не работает и резервная копия недоступна. ': '但代理程式不再運作且備份不可用。',
              'предыдущий сеанс. Автоматический сброс не выполняется: откройте «Диагностика» или «Журнал».': '上一屆會議。不發生自動重置：開啟診斷或歷史記錄。'}}
+
+
+# Native routing status (English fallback in locales awaiting review).
+for _code, _catalog in CATALOGS.items():
+    _catalog.update({
+        "Application exclusions unverified": (
+            "Исключения приложений не подтверждены"
+            if _code == "ru" else "Application exclusions unverified"),
+        "WinDivert exclusions may not be active. Restore network settings and reconnect.": (
+            "Исключения WinDivert могут не работать. Восстановите сеть и подключитесь заново."
+            if _code == "ru" else "WinDivert exclusions may not be active. Restore network settings and reconnect."),
+    })
