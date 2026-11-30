@@ -835,8 +835,10 @@ class ApplicationExclusionsDialog(tk.Toplevel):
         self.grab_set()
         self.resizable(True, True)
         self.result = False
+        self._loaded_identities = None
         try:
-            self.identities = list(core.load_application_exclusions())
+            self._loaded_identities = tuple(core.load_application_exclusions())
+            self.identities = list(self._loaded_identities)
         except Exception as exc:
             self.identities = []
             messagebox.showerror(
@@ -1013,7 +1015,21 @@ class ApplicationExclusionsDialog(tk.Toplevel):
         self.identities = []
         self._refresh()
 
+    def _exclusion_snapshot_current(self):
+        try:
+            return (self._loaded_identities is not None and
+                    tuple(core.load_application_exclusions()) == self._loaded_identities)
+        except Exception:
+            return False
+
     def _save(self):
+        if not self._exclusion_snapshot_current():
+            messagebox.showerror(
+                APP_NAME,
+                tr("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0438\u0441\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0439. %s") % "EXCLUSIONS_SNAPSHOT_CHANGED",
+                parent=self,
+            )
+            return
         if os.name == "nt" and self.identities:
             capability = core.application_exclusion_capability(sys.platform)
             if (
@@ -1043,6 +1059,15 @@ class ApplicationExclusionsDialog(tk.Toplevel):
                         parent=self,
                     )
                     return
+        # Bootstrap may display UAC and take time. Revalidate the original
+        # readable snapshot before persisting the user's edited list.
+        if not self._exclusion_snapshot_current():
+            messagebox.showerror(
+                APP_NAME,
+                tr("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0438\u0441\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0439. %s") % "EXCLUSIONS_SNAPSHOT_CHANGED",
+                parent=self,
+            )
+            return
         try:
             saved = core.save_application_exclusions(self.identities)
         except Exception as exc:

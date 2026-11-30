@@ -562,6 +562,7 @@ class ApplicationExclusionsPortableBootstrapTests(unittest.TestCase):
             gui.ApplicationExclusionsDialog
         )
         dlg.identities = [mock.Mock()]
+        dlg._loaded_identities = ()
         dlg.result = False
         dlg.destroy = mock.Mock()
         return dlg
@@ -577,6 +578,7 @@ class ApplicationExclusionsPortableBootstrapTests(unittest.TestCase):
             "backend": "windivert",
         }
         with mock.patch.object(gui.os, "name", "nt"), \
+             mock.patch.object(gui.core, "load_application_exclusions", return_value=()), \
              mock.patch.object(
                  gui.core,
                  "application_exclusion_capability",
@@ -612,6 +614,7 @@ class ApplicationExclusionsPortableBootstrapTests(unittest.TestCase):
             "reason": "bootstrap failed",
         }
         with mock.patch.object(gui.os, "name", "nt"), \
+             mock.patch.object(gui.core, "load_application_exclusions", return_value=()), \
              mock.patch.object(
                  gui.core,
                  "application_exclusion_capability",
@@ -634,6 +637,34 @@ class ApplicationExclusionsPortableBootstrapTests(unittest.TestCase):
         error.assert_called_once()
         self.assertFalse(dlg.result)
         dlg.destroy.assert_not_called()
+
+    def test_unreadable_initial_snapshot_cannot_overwrite_exclusions(self):
+        dlg = self.dialog()
+        dlg._loaded_identities = None
+        with mock.patch.object(gui.core, "save_application_exclusions") as save, \
+             mock.patch.object(gui.core, "prepare_windows_application_exclusion_backend") as prepare, \
+             mock.patch.object(gui.messagebox, "showerror") as error:
+            dlg._save()
+        save.assert_not_called()
+        prepare.assert_not_called()
+        error.assert_called_once()
+        self.assertFalse(dlg.result)
+
+    def test_changed_snapshot_during_bootstrap_refuses_save(self):
+        dlg = self.dialog()
+        initial = {"live_enforcement_supported": False, "portable_bootstrap_available": True}
+        ready = {"live_enforcement_supported": True, "backend": "windivert"}
+        with mock.patch.object(gui.os, "name", "nt"), \
+             mock.patch.object(gui.core, "load_application_exclusions", side_effect=[(), (mock.Mock(),)]), \
+             mock.patch.object(gui.core, "application_exclusion_capability", return_value=initial), \
+             mock.patch.object(gui.core, "prepare_windows_application_exclusion_backend", return_value=ready), \
+             mock.patch.object(gui.core, "save_application_exclusions") as save, \
+             mock.patch.object(gui.messagebox, "showerror") as error:
+            dlg._save()
+        save.assert_not_called()
+        error.assert_called_once()
+        self.assertFalse(dlg.result)
+
 
 class FinalStatusUxTests(unittest.TestCase):
     def status(self, **overrides):
