@@ -40,7 +40,7 @@ function Start-Process([string]$FilePath, [string]$ArgumentList, [switch]$Wait, 
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell transaction fixture")
 class WindowsUpgradeTransactionTests(unittest.TestCase):
-    def run_case(self, mode, existing=True, active=False, corrupt=False):
+    def run_case(self, mode, existing=True, active=False, corrupt=False, cached=False):
         with tempfile.TemporaryDirectory(prefix="apl-upgrade-transaction-") as td:
             root = Path(td)
             payload, target, local = (root / x for x in ("payload", "install", "local"))
@@ -91,7 +91,8 @@ class WindowsUpgradeTransactionTests(unittest.TestCase):
             ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
             run = subprocess.run([str(ps),"-NoProfile","-File",str(helper),
                 "-PayloadRoot",str(payload),"-InstallRoot",str(target),
-                "-WinDivertPayloadRoot",str(native),"-RepairInstallerSource",str(repair_source)],
+                "-WinDivertPayloadRoot",str(native)]+
+                (["-KeepRepairInstaller"] if cached else ["-RepairInstallerSource",str(repair_source)]),
                 env=env,capture_output=True,timeout=30)
             log = (local/"Arvectum/ProxyLauncher/install.log").read_text(encoding="utf-8-sig")
             good = mode == "success" and not corrupt
@@ -103,7 +104,7 @@ class WindowsUpgradeTransactionTests(unittest.TestCase):
                 self.assertEqual(mf.read_bytes(), incoming if good else old_mf, log)
             self.assertEqual(repair.exists(), existing or good, log)
             if repair.exists():
-                self.assertEqual(repair.read_bytes(), b"new repair" if good else b"old repair", log)
+                self.assertEqual(repair.read_bytes(), b"new repair" if good and not cached else b"old repair", log)
             for suffix in (".installing",".old"):
                 self.assertFalse(Path(str(exe)+suffix).exists(),log)
             if mode == "stop-fails" or corrupt:
@@ -129,3 +130,6 @@ class WindowsUpgradeTransactionTests(unittest.TestCase):
     def test_dependency_failure(self): self.run_case("success",active=True,corrupt=True)
     def test_success(self): self.run_case("success",active=True)
     def test_restart_failure(self): self.run_case("restart-fails",active=True)
+
+    def test_cached_repair(self): self.run_case("success",cached=True)
+    def test_cached_repair_rejection(self): self.run_case("native-fails",cached=True)

@@ -149,6 +149,7 @@ function Remove-OwnedService {
     if ($null -eq $service) {
         return
     }
+    Assert-OwnedServiceIdentity
     if ($service.Status -ne [ServiceProcess.ServiceControllerStatus]::Stopped) {
         Stop-Service -Name $ServiceName -Force -ErrorAction SilentlyContinue
         try {
@@ -365,64 +366,254 @@ function Write-Marker {
     $json = $payload | ConvertTo-Json -Depth 6
     $temporary = "$MarkerPath.tmp-$PID"
     $utf8 = New-Object System.Text.UTF8Encoding($false)
-    [IO.File]::WriteAllText($temporary, $json, $utf8)
-    Move-Item -LiteralPath $temporary -Destination $MarkerPath -Force
+    Assert-PlainPath $MarkerPath
+    if (Test-Path -LiteralPath $temporary) { throw "Marker staging path already exists." }
+    try {
+        [IO.File]::WriteAllText($temporary, $json, $utf8)
+        Move-Item -LiteralPath $temporary -Destination $MarkerPath -Force
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
+    }
 }
 
-function Install-Stack {
-    if (-not $SourceDirectory) {
-        throw "SourceDirectory is required for Install."
+function Assert-OwnedServiceIdentity {
+    $service = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
+    if ($null -eq $service) { return }
+    $expected = '"' + (Join-Path $InstallRoot $ServiceFile) + '"'
+    if ($service.PathName -ine $expected -or $service.StartName -ine "LocalSystem" -or
+        $service.StartMode -ne "Auto" -or $service.ServiceType -ne "Own Process") {
+        throw "Foreign or modified WinDivert routing service identity; refusing maintenance."
     }
+}
+
+function Assert-PlainPath([string]$Path) {
+    $cursor = $Path
+    while ($cursor) {
+        if (Test-Path -LiteralPath $cursor) {
+            $item = Get-Item -LiteralPath $cursor -Force
+            if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Reparse point in WinDivert maintenance path: $cursor"
+            }
+        }
+        $parent = Split-Path -Parent $cursor
+        if ($parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+}
+
+function Get-InstalledSnapshot {
+    Assert-PlainPath $InstallRoot
+    Assert-PlainPath $MarkerPath
+    Assert-OwnedServiceIdentity
+    $service = Get-OwnedService
+    $hasRoot = Test-Path -LiteralPath $InstallRoot
+    $hasMarker = Test-Path -LiteralPath $MarkerPath
+    if ($null -eq $service -and -not $hasRoot -and -not $hasMarker) {
+        if (Get-WinDivertDriverImagePath) { throw "Unowned WinDivert driver without stack." }
+        return $null
+    }
+    if ($null -eq $service -or -not $hasRoot -or -not $hasMarker) {
+        throw "Incomplete prior WinDivert ownership; manual verified recovery required."
+    }
+    if ($service.Status -notin @("Running", "Stopped")) {
+        throw "WinDivert service is in a transitional state."
+    }
+    $expectedFiles = @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")
+    $items = @(Get-ChildItem -LiteralPath $InstallRoot -Force)
+    if ($items.Count -ne $expectedFiles.Count -or @($items | Where-Object {
+        $_.PSIsContainer -or $_.Name -notin $expectedFiles
+    }).Count) { throw "Unexpected files in existing WinDivert stack." }
+    foreach ($name in $expectedFiles) { Assert-PlainPath (Join-Path $InstallRoot $name) }
+    $old = Verify-Source -Directory $InstallRoot
+    $marker = Get-Content -LiteralPath $MarkerPath -Raw | ConvertFrom-Json
+    if ($marker.schema -cne "arvectum.proxy.windows-windivert-stack.v1" -or
+        $marker.version -cne $Version -or $marker.install_root -ine $InstallRoot -or
+        $marker.service.name -cne $ServiceName -or $marker.service.filename -cne $ServiceFile -or
+        $marker.service.sha256 -ine $old.service_sha256 -or
+        $marker.dependency.dll_sha256 -ine $old.dll_sha256 -or
+        $marker.dependency.driver_sha256 -ine $old.driver_sha256 -or
+        $marker.dependency.license_sha256 -ine $old.license_sha256 -or
+        $marker.dependency.driver_signer_thumbprint -ine $old.driver_signer_thumbprint) {
+        throw "Previous WinDivert marker does not match verified owned files."
+    }
+    return [ordered]@{
+        service_hash = $old.service_sha256
+        marker_hash = Get-Sha256 $MarkerPath
+        dependency_hash = Get-Sha256 (Join-Path $InstallRoot "windivert-dependency.json")
+        running = ($service.Status -eq "Running")
+    }
+}
+
+function New-ProtectedBackup {
+    $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    if (-not $parent) { throw "Program Files unavailable for WinDivert backup." }
+    Assert-PlainPath $parent
+    $path = Join-Path $parent ("Arvectum-WinDivert-Rollback-" + [guid]::NewGuid().ToString("N"))
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    foreach ($sidText in @("S-1-5-18", "S-1-5-32-544")) {
+        $sid = New-Object Security.Principal.SecurityIdentifier($sidText)
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule(
+            $sid, "FullControl", "ContainerInherit,ObjectInherit", "None", "Allow")
+        $acl.AddAccessRule($rule)
+    }
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier("S-1-5-32-544")))
+    if (Test-Path -LiteralPath $path) { throw "Backup path already exists." }
+    [IO.Directory]::CreateDirectory($path, $acl) | Out-Null
+    Assert-PlainPath $path
+    $actual = Get-Acl -LiteralPath $path
+    if (-not $actual.AreAccessRulesProtected -or
+        $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne "S-1-5-32-544") {
+        throw "Native backup ACL verification failed."
+    }
+    $rules = @($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -ne 2 -or @($rules | Where-Object {
+        $_.IdentityReference.Value -notin @("S-1-5-18","S-1-5-32-544") -or
+        $_.AccessControlType -ne "Allow" -or $_.FileSystemRights -ne "FullControl"
+    }).Count) { throw "Native backup access rules mismatch." }
+    return $path
+}
+
+function Stop-StackService {
+    Assert-OwnedServiceIdentity
+    $service = Get-OwnedService
+    if ($null -eq $service) { throw "Owned WinDivert service disappeared." }
+    if ($service.Status -ne "Stopped") {
+        Stop-Service -Name $ServiceName -ErrorAction Stop
+        (Get-Service -Name $ServiceName).WaitForStatus(
+            [ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
+    }
+}
+
+function Start-StackService {
+    Assert-OwnedServiceIdentity
+    Start-Service -Name $ServiceName
+    (Get-Service -Name $ServiceName).WaitForStatus(
+        [ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
+}
+
+function New-StackService {
+    $servicePath = Join-Path $InstallRoot $ServiceFile
+    $serviceArgs = @{
+        Name = $ServiceName
+        BinaryPathName = ('"{0}"' -f $servicePath)
+        DisplayName = $ServiceDisplayName
+        Description = "Privileged per-application routing service for Arvectum Proxy Launcher."
+        StartupType = "Automatic"
+        DependsOn = "BFE"
+    }
+    New-Service @serviceArgs | Out-Null
+}
+function Install-Stack {
+    if (-not $SourceDirectory) { throw "SourceDirectory is required for Install." }
     Assert-Elevated
     $verified = Verify-Source -Directory $SourceDirectory
-
+    $build = Get-Content -LiteralPath (Join-Path $verified.source "windivert-stack-build.json") -Raw | ConvertFrom-Json
+    if ($SourceCommit -cnotmatch '^[0-9a-f]{40}$' -or
+        $build.schema -cne "arvectum.proxy.windows-windivert-build.v1" -or
+        $build.version -cne $Version -or $build.source_commit -cne $SourceCommit -or
+        $build.service.filename -cne $ServiceFile -or $build.service.sha256 -ine $verified.service_sha256 -or
+        $build.dependency_manifest_sha256 -ine (Get-Sha256 (Join-Path $verified.source "windivert-dependency.json"))) {
+        throw "Incoming native bundle identity mismatch."
+    }
     Assert-NoForeignWinDivertDriverService
-    Remove-OwnedService
-    Remove-OwnedWinDivertDriverService
-    if (Test-Path -LiteralPath $InstallRoot) {
-        Remove-Item -LiteralPath $InstallRoot -Recurse -Force
-    }
-    New-Item -ItemType Directory -Path $InstallRoot -Force | Out-Null
-
-    foreach ($name in @(
-        $ServiceFile,
-        "WinDivert.dll",
-        "WinDivert64.sys",
-        "WinDivert-LICENSE",
-        "windivert-dependency.json"
-    )) {
-        Copy-Item -LiteralPath (Join-Path $verified.source $name) -Destination (Join-Path $InstallRoot $name) -Force
-    }
-
+    $previous = Get-InstalledSnapshot
+    $servicePath = Join-Path $InstallRoot $ServiceFile
+    $backup = $null
+    $mutationStarted = $false
+    $freshRootCreated = $false
+    $freshServiceCreated = $false
+    $success = $false
+    $rollbackVerified = $false
     try {
-        $servicePath = Join-Path $InstallRoot $ServiceFile
-        $serviceArgs = @{
-            Name = $ServiceName
-            BinaryPathName = ('"{0}"' -f $servicePath)
-            DisplayName = $ServiceDisplayName
-            Description = "Privileged per-application routing service for Arvectum Proxy Launcher."
-            StartupType = "Automatic"
-            DependsOn = "BFE"
+        if ($null -ne $previous) {
+            if ((Get-Sha256 (Join-Path $verified.source "windivert-dependency.json")) -ine $previous.dependency_hash) {
+                throw "Dependency manifest changed; in-place native upgrade refused."
+            }
+            $backup = New-ProtectedBackup
+            Copy-Item -LiteralPath $servicePath -Destination (Join-Path $backup $ServiceFile)
+            Copy-Item -LiteralPath $MarkerPath -Destination (Join-Path $backup "windivert-stack.json")
+            Assert-Sha256 (Join-Path $backup $ServiceFile) $previous.service_hash | Out-Null
+            Assert-Sha256 (Join-Path $backup "windivert-stack.json") $previous.marker_hash | Out-Null
+            $previous | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $backup "previous.json") -Encoding UTF8
+            Write-Diagnostic "verified previous native backup: $backup"
+            $current = Get-InstalledSnapshot
+            if ($null -eq $current -or $current.service_hash -ine $previous.service_hash -or
+                $current.marker_hash -ine $previous.marker_hash -or
+                $current.running -ne $previous.running) { throw "Previous native state changed before mutation." }
+            $mutationStarted = $true
+            Stop-StackService
+            Copy-Item -LiteralPath (Join-Path $verified.source $ServiceFile) -Destination $servicePath -Force
+        } else {
+            $mutationStarted = $true
+            New-Item -ItemType Directory -Path $InstallRoot | Out-Null
+            $freshRootCreated = $true
+            foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
+                Copy-Item -LiteralPath (Join-Path $verified.source $name) -Destination (Join-Path $InstallRoot $name)
+            }
+            New-StackService
+            $freshServiceCreated = $true
         }
-        New-Service @serviceArgs | Out-Null
-        Start-Service -Name $ServiceName
-        (Get-Service -Name $ServiceName).WaitForStatus(
-            [ServiceProcess.ServiceControllerStatus]::Running,
-            [TimeSpan]::FromSeconds(15)
-        )
+        Assert-Sha256 $servicePath $verified.service_sha256 | Out-Null
+        Start-StackService
         Write-Marker -Verified $verified
+        $installed = Get-InstalledSnapshot
+        if ($null -eq $installed -or -not $installed.running -or
+            $installed.service_hash -ine $verified.service_sha256) { throw "Native install readback mismatch." }
+        $success = $true
+    } catch {
+        $failure = $_
+        if ($mutationStarted) {
+            try {
+                if ($null -ne $previous) {
+                    Assert-NoForeignWinDivertDriverService
+                    Assert-PlainPath $InstallRoot
+                    Assert-PlainPath $MarkerPath
+                    Assert-Sha256 (Join-Path $backup $ServiceFile) $previous.service_hash | Out-Null
+                    Assert-Sha256 (Join-Path $backup "windivert-stack.json") $previous.marker_hash | Out-Null
+                    Stop-StackService
+                    Assert-PlainPath $servicePath
+                    Copy-Item -LiteralPath (Join-Path $backup $ServiceFile) -Destination $servicePath -Force
+                    Copy-Item -LiteralPath (Join-Path $backup "windivert-stack.json") -Destination $MarkerPath -Force
+                    Assert-Sha256 $servicePath $previous.service_hash | Out-Null
+                    Assert-Sha256 $MarkerPath $previous.marker_hash | Out-Null
+                    if ($previous.running) { Start-StackService }
+                    $restored = Get-InstalledSnapshot
+                    if ($null -eq $restored -or $restored.running -ne $previous.running -or $restored.service_hash -ine $previous.service_hash -or
+                        $restored.marker_hash -ine $previous.marker_hash) { throw "Native rollback readback mismatch." }
+                } else {
+                    if ($freshServiceCreated) { Remove-OwnedService }
+                    if ($freshRootCreated) {
+                        foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
+                            $file = Join-Path $InstallRoot $name
+                            if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+                        }
+                        if (@(Get-ChildItem -LiteralPath $InstallRoot -Force).Count) { throw "Unexpected fresh stack files." }
+                        Remove-Item -LiteralPath $InstallRoot
+                    }
+                    if (Test-Path -LiteralPath $MarkerPath) { Remove-Item -LiteralPath $MarkerPath -Force }
+                    if ($null -ne (Get-InstalledSnapshot)) { throw "Fresh rollback not empty." }
+                }
+                $rollbackVerified = $true
+                Write-Diagnostic "native rollback verified"
+            } catch {
+                Write-Diagnostic "CRITICAL native rollback failed; backup retained: $backup; error=$($_.Exception.Message)"
+            }
+        }
+        throw $failure
+    } finally {
+        if ($backup -and ($success -or $rollbackVerified -or -not $mutationStarted)) {
+            Assert-PlainPath $backup
+            foreach ($name in @($ServiceFile, "windivert-stack.json", "previous.json")) {
+                $file = Join-Path $backup $name
+                if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+            }
+            if (@(Get-ChildItem -LiteralPath $backup -Force).Count -eq 0) {
+                Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
-    catch {
-        try { Remove-OwnedService } catch {}
-        Remove-Item -LiteralPath $InstallRoot -Recurse -Force -ErrorAction SilentlyContinue
-        Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction SilentlyContinue
-        throw
-    }
-
-    Write-Output (
-        "ARVECTUM_WINDIVERT_STACK_INSTALLED service={0} version={1}" -f
-        $ServiceName, $Version
-    )
+    Write-Output ("ARVECTUM_WINDIVERT_STACK_INSTALLED service={0} version={1}" -f $ServiceName, $Version)
 }
 
 function Uninstall-Stack {

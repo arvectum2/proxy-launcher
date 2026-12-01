@@ -78,6 +78,7 @@ jobs:
             tests.test_windows_app_control_final_local_gate `
             tests.test_windows_installer_wdac_invocation `
             tests.test_windows_upgrade_transaction `
+            tests.test_windows_native_transaction `
             tests.test_windows_installer_windivert_workflow_contract `
             -v
 
@@ -236,6 +237,7 @@ jobs:
             out/windows-windivert-stack/windivert-stack-build.json
             out/windows-windivert-stack/windivert-dependency.json
             ${{ runner.temp }}/apl-*.log
+            ~/AppData/Local/Arvectum/ProxyLauncher/install.log
 
       - name: Upload canonical Windows installer RC and acceptance evidence
         uses: actions/upload-artifact@v4

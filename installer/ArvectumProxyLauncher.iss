@@ -124,6 +124,15 @@ Name: "{autoprograms}\Repair Arvectum Proxy Launcher"; Filename: "{app}\{#Repair
 ; No desktop shortcut: Desktop may itself be protected by Controlled Folder Access.
 
 [Code]
+var
+  PostInstallIncomplete: Boolean;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if PostInstallIncomplete then Result := 20;
+end;
+
 function RunEmbeddedHelper(const Helper, Arguments: String; var ErrorText: String): Boolean;
 var
   PowerShell, HelperPath: String;
@@ -212,9 +221,16 @@ begin
 #endif
 #ifdef WinDivertStackPayloadDir
   if Extra <> '-PreflightOnly' then
-    Result := Result + ' -WinDivertPayloadRoot "' +
-      ExpandConstant('{tmp}\windivert') + '" -RepairInstallerSource "' +
-      ExpandConstant('{srcexe}') + '"';
+    begin
+      Result := Result + ' -WinDivertPayloadRoot "' +
+        ExpandConstant('{tmp}\windivert') + '"';
+      if CompareText(ExpandConstant('{srcexe}'),
+          ExpandConstant('{app}\{#RepairExeName}')) = 0 then
+        Result := Result + ' -KeepRepairInstaller'
+      else
+        Result := Result + ' -RepairInstallerSource "' +
+          ExpandConstant('{srcexe}') + '"';
+    end;
 #endif
   if Extra <> '' then
     Result := Result + ' ' + Extra;
@@ -267,6 +283,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
+    PostInstallIncomplete := True;
     // Finish ordinary Inno writes first. Only then perform the runtime/network
     // handover so an earlier Setup/CFA failure leaves the old runtime untouched.
 #ifdef WinDivertStackPayloadDir
@@ -280,6 +297,7 @@ begin
     // Commit ownership only after the exact application payload and runtime
     // handover have succeeded. A failed partial install must remain unowned.
     CommitInstallOwnership();
+    PostInstallIncomplete := False;
   end;
 end;
 

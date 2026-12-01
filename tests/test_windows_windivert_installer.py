@@ -40,10 +40,13 @@ def test_install_verifies_source_and_rejects_foreign_driver_before_mutation():
         "$verified = Verify-Source -Directory $SourceDirectory"
     )
     foreign_guard = install.index("Assert-NoForeignWinDivertDriverService")
-    remove = install.index("Remove-OwnedService")
-    driver_cleanup = install.index("Remove-OwnedWinDivertDriverService")
-    copy = install.index("Copy-Item")
-    assert verify < foreign_guard < remove < driver_cleanup < copy
+    snapshot = install.index("$previous = Get-InstalledSnapshot")
+    stop = install.index("Stop-StackService")
+    backup = install.index("$backup = New-ProtectedBackup")
+    assert verify < foreign_guard < snapshot < backup < stop
+    assert "Remove-OwnedWinDivertDriverService" not in install.split("function Uninstall-Stack", 1)[0]
+    assert "Assert-OwnedServiceIdentity" in text
+    assert "native rollback verified" in install
 
     guard = text[
         text.index("function Assert-NoForeignWinDivertDriverService"):

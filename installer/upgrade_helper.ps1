@@ -5,6 +5,7 @@ param(
   [string]$LegacyInstallRoot,
   [string]$WinDivertPayloadRoot,
   [string]$RepairInstallerSource,
+  [switch]$KeepRepairInstaller,
   [switch]$PreflightOnly
 )
 Set-StrictMode -Version Latest
@@ -351,10 +352,15 @@ try {
   $repairChanged = $false
   $repairNeedsCopy = $false
   if ($WinDivertPayloadRoot) {
-    if (-not $RepairInstallerSource -or -not (Test-Path -LiteralPath $RepairInstallerSource -PathType Leaf)) {
-      throw 'native handover requires the repair installer source'
+    if ($KeepRepairInstaller) {
+      if ($RepairInstallerSource -or -not $repairExisted) { throw 'invalid cached repair admission' }
+      Write-InstallLog 'running cached repair installer preserved'
+    } else {
+      if (-not $RepairInstallerSource -or -not (Test-Path -LiteralPath $RepairInstallerSource -PathType Leaf)) {
+        throw 'native handover requires the repair installer source'
+      }
+      $repairNeedsCopy = -not (Test-ExactPath $RepairInstallerSource $repair)
     }
-    $repairNeedsCopy = -not (Test-ExactPath $RepairInstallerSource $repair)
     if ($repairNeedsCopy) {
       $repairHash = Get-Sha256 $RepairInstallerSource
       Copy-Item -LiteralPath $RepairInstallerSource -Destination $repairStaged
