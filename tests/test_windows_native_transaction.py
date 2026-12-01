@@ -18,6 +18,7 @@ $DiagnosticLogPath = Join-Path $env:APL_FIXTURE_ROOT "log.txt"
 $script:exists = $env:APL_FIXTURE_EXISTING -eq "1"
 $script:running = $env:APL_FIXTURE_RUNNING -eq "1"
 $script:startCount = 0
+$script:driverRegistered = $false
 function Test-Elevated { return $true }
 function Assert-Elevated {}
 function Select-NativeLayout {}
@@ -28,7 +29,10 @@ function Assert-OwnedServiceIdentity {
     if ($env:APL_FIXTURE_MODE -eq "foreign") { throw "foreign fixture" }
 }
 function Assert-NoForeignWinDivertDriverService {}
-function Get-WinDivertDriverImagePath { return $null }
+function Get-WinDivertDriverImagePath {
+    if ($script:driverRegistered) { return $InstalledDriverPath }
+    return $null
+}
 function Get-OwnedService {
     if ($script:exists) {
         return [pscustomobject]@{Status = $(if ($script:running) {"Running"} else {"Stopped"})}
@@ -57,6 +61,10 @@ function Stop-StackService {
 }
 function Start-StackService {
     $script:startCount++
+    if ($env:APL_FIXTURE_MODE -in @("fresh-driver-rollback","fresh-driver-stuck")) {
+        $script:driverRegistered = $true
+        throw "injected failure after driver registration"
+    }
     if ($env:APL_FIXTURE_MODE -eq "start-always-fails" -or
         ($env:APL_FIXTURE_MODE -eq "start-fails" -and $script:startCount -eq 1)) {
         throw "injected start failure"
@@ -65,7 +73,12 @@ function Start-StackService {
 }
 function New-StackService { $script:exists = $true }
 function Remove-OwnedService { $script:exists = $false; $script:running = $false }
-function Remove-OwnedWinDivertDriverService {}
+function Remove-OwnedWinDivertDriverService {
+    if ($script:driverRegistered) {
+        Write-Diagnostic "FIXTURE driver removal"
+        if ($env:APL_FIXTURE_MODE -ne "fresh-driver-stuck") { $script:driverRegistered = $false }
+    }
+}
 function Copy-Item([string]$LiteralPath, [string]$Destination, [switch]$Force) {
     if ($env:APL_FIXTURE_MODE -eq "copy-fails" -and
         $LiteralPath -eq (Join-Path (Join-Path (Join-Path $env:APL_FIXTURE_ROOT "backup") "incoming") $ServiceFile) -and
@@ -136,6 +149,15 @@ class NativeTransactionTests(unittest.TestCase):
             log = (root/"log.txt").read_text(encoding="utf-8-sig")
             success = mode in ("success","same","same-stopped")
             self.assertEqual(result.returncode,0 if success else 1,log)
+            if mode == "fresh-driver-stuck":
+                self.assertTrue(target.exists(),log)
+                self.assertTrue((target/SERVICE).exists(),log)
+                self.assertTrue((root/"backup"/"transaction.json").exists(),log)
+                self.assertIn("Fresh rollback driver registration remains",log)
+                self.assertIn("CRITICAL native rollback failed",log)
+                return
+            if mode == "fresh-driver-rollback":
+                self.assertIn("FIXTURE driver removal",log)
             self.assertEqual(target.exists(), existing or success,log)
             self.assertEqual(marker.exists(), existing or success,log)
             if target.exists():
@@ -179,6 +201,12 @@ class NativeTransactionTests(unittest.TestCase):
     def test_fresh_success(self): self.run_case("success",existing=False)
     def test_fresh_start_failure(self): self.run_case("start-fails",existing=False)
     def test_fresh_copy_failure(self): self.run_case("copy-fails",existing=False)
+    def test_fresh_driver_registration_removed_before_image_cleanup(self):
+        self.run_case("fresh-driver-rollback",existing=False)
+
+    def test_fresh_driver_registration_uncertainty_retains_image_and_receipt(self):
+        self.run_case("fresh-driver-stuck",existing=False)
+
 
     def test_identical_running_stack_is_noop(self): self.run_case("same")
     def test_identical_stopped_stack_is_not_noop(self): self.run_case("same-stopped",running=False)

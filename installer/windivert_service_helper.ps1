@@ -206,7 +206,11 @@ function Get-WinDivertDriverImagePath {
     if (-not (Test-Path -LiteralPath $registryPath)) {
         return $null
     }
-    return [string](Get-ItemPropertyValue -LiteralPath $registryPath -Name ImagePath -ErrorAction Stop)
+    $path = [string](Get-ItemPropertyValue -LiteralPath $registryPath -Name ImagePath -ErrorAction Stop)
+    if ([string]::IsNullOrWhiteSpace($path)) {
+        throw "WinDivert driver registration has no image path; ownership is unknown."
+    }
+    return $path
 }
 
 function Assert-NoForeignWinDivertDriverService {
@@ -880,7 +884,15 @@ function Install-Stack {
                     if ($null -eq $restored -or $restored.running -ne $previous.running -or $restored.service_hash -ine $previous.service_hash -or
                         $restored.marker_hash -ine $previous.marker_hash) { throw "Native rollback readback mismatch." }
                 } else {
-                    if ($freshServiceCreated) { Remove-OwnedService }
+                    if ($freshServiceCreated) {
+                        Remove-OwnedService
+                        # The candidate may already have opened WinDivert before
+                        # marker publication or final readback failed. Remove
+                        # only its exact owned driver before deleting image bytes.
+                        Assert-NoForeignWinDivertDriverService
+                        Remove-OwnedWinDivertDriverService
+                        if (Get-WinDivertDriverImagePath) { throw "Fresh rollback driver registration remains." }
+                    }
                     if ($freshRootCreated) {
                         foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
                             $file = Join-Path $InstallRoot $name
@@ -933,7 +945,9 @@ function Uninstall-Stack {
         return
     }
     Remove-OwnedService
+    Assert-NoForeignWinDivertDriverService
     Remove-OwnedWinDivertDriverService
+    if (Get-WinDivertDriverImagePath) { throw "Native uninstall driver registration remains." }
     Assert-PlainPath $InstallRoot
     Assert-PlainPath $MarkerPath
     foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {

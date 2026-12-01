@@ -44,7 +44,13 @@ def test_install_verifies_source_and_rejects_foreign_driver_before_mutation():
     stop = install.index("Stop-StackService")
     backup = install.index("$backup = New-ProtectedBackup")
     assert verify < foreign_guard < snapshot < backup < stop
-    assert "Remove-OwnedWinDivertDriverService" not in install.split("function Uninstall-Stack", 1)[0]
+    # Never remove a driver during successful install or predecessor rollback.
+    # The sole exception is verified fresh-candidate rollback.
+    body = install.split("function Uninstall-Stack", 1)[0]
+    rollback = body[body.index("if ($freshServiceCreated) {"):]
+    assert body.count("Remove-OwnedWinDivertDriverService") == 1
+    assert rollback.index("Remove-OwnedService") < rollback.index("Assert-NoForeignWinDivertDriverService") < rollback.index("Remove-OwnedWinDivertDriverService")
+    assert rollback.index("Fresh rollback driver registration remains") < rollback.index("if ($freshRootCreated)")
     assert "Assert-OwnedServiceIdentity" in text
     assert "native rollback verified" in install
 
