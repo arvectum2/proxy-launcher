@@ -60,7 +60,10 @@ class WindowsMaintenanceFlowTests(unittest.TestCase):
         self.assertIn("CacheRepairInstaller();", step)
         self.assertIn("InstallVerifiedPayload();", step)
         self.assertIn("CommitInstallOwnership();", step)
-        self.assertLess(step.index("CacheRepairInstaller();"), step.index("InstallVerifiedPayload();"))
+        native, legacy = step.split("#ifdef WinDivertStackPayloadDir", 1)[1].split("#else", 1)
+        self.assertIn("InstallVerifiedPayload();", native)
+        self.assertNotIn("CacheRepairInstaller();", native)
+        self.assertLess(legacy.index("CacheRepairInstaller();"), legacy.index("InstallVerifiedPayload();"))
         self.assertLess(step.index("InstallVerifiedPayload();"), step.index("CommitInstallOwnership();"))
 
     def test_install_ownership_marker_is_committed_only_after_verified_payload(self):

@@ -142,13 +142,16 @@ def test_inno_embeds_windivert_stack_and_helper_owns_uac():
     assert "windivert-dependency.json" in script
     assert "windivert-stack-build.json" in script
     assert "windivert_service_helper.ps1" in script
-    install_section = script[
-        script.index("function RunElevatedWinDivertInstall"):
-        script.index("function HelperArguments")
+    upgrade = (ROOT / "installer" / "upgrade_helper.ps1").read_text(encoding="utf-8")
+    install_section = upgrade[
+        upgrade.index("function Invoke-WinDivertHandover"):
+        upgrade.index("function Start-RuntimeAndVerify")
     ]
-    assert "Result := Exec(PowerShell, Arguments" in install_section
-    assert "ShellExec('runas'" not in install_section
+    assert "Start-Process -FilePath $powershell" in install_section
+    assert "-Verb RunAs" not in install_section
     assert "-Action Install -SourceDirectory" in install_section
+    assert "Invoke-WinDivertHandover $manifest" in upgrade
+    assert "RunElevatedWinDivertInstall" not in script
     assert "function Invoke-SelfElevated" in helper
     assert "Start-Process -FilePath $powershell -Verb RunAs" in helper
     assert "apl-windivert-service-helper.log" in helper

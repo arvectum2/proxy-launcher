@@ -3,6 +3,8 @@ param(
   [Parameter(Mandatory)] [string]$PayloadRoot,
   [Parameter(Mandatory)] [string]$InstallRoot,
   [string]$LegacyInstallRoot,
+  [string]$WinDivertPayloadRoot,
+  [string]$RepairInstallerSource,
   [switch]$PreflightOnly
 )
 Set-StrictMode -Version Latest
@@ -211,6 +213,41 @@ function Get-MaintenanceKind([string]$ExistingRoot, [string]$ExistingExe, [strin
   return 'REPAIR'
 }
 
+function Invoke-WinDivertHandover($Manifest) {
+  if (-not $WinDivertPayloadRoot) { return }
+  $helper = Join-Path $PayloadRoot 'windivert_service_helper.ps1'
+  if ((Get-Sha256 $helper) -ine [string]$Manifest.windivert_service_helper_sha256) {
+    throw 'WinDivert helper SHA256 verification failed'
+  }
+  $stack = Get-Content -LiteralPath (Join-Path $WinDivertPayloadRoot 'windivert-stack-build.json') -Raw | ConvertFrom-Json
+  $dependency = Join-Path $WinDivertPayloadRoot 'windivert-dependency.json'
+  if ((Get-Sha256 $dependency) -ine [string]$Manifest.windivert_dependency_manifest_sha256 -or
+      [string]$stack.schema -cne 'arvectum.proxy.windows-windivert-build.v1' -or
+      [string]$stack.version -cne '2.2.2' -or
+      [string]$stack.source_commit -cne [string]$Manifest.source_commit -or
+      [string]$stack.service.filename -cne 'ArvectumProxyWinDivertRoutingService.exe' -or
+      [string]$stack.service.sha256 -ine [string]$Manifest.windivert_service_sha256 -or
+      [string]$stack.dependency_manifest_sha256 -ine [string]$Manifest.windivert_dependency_manifest_sha256) {
+    throw 'WinDivert stack manifest identity verification failed'
+  }
+  $service = Join-Path $WinDivertPayloadRoot 'ArvectumProxyWinDivertRoutingService.exe'
+  if ((Get-Sha256 $service) -ine [string]$Manifest.windivert_service_sha256) {
+    throw 'WinDivert service SHA256 verification failed'
+  }
+  $commit = [string]$Manifest.source_commit
+  if ($commit -cnotmatch '^[0-9a-f]{40}$') { throw 'invalid WinDivert source commit' }
+  $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $arguments = '-NoProfile -ExecutionPolicy Bypass "' + $helper +
+    '" -Action Install -SourceDirectory "' + $WinDivertPayloadRoot +
+    '" -SourceCommit "' + $commit + '"'
+  Write-InstallLog 'native handover requested before application replacement'
+  $child = Start-Process -FilePath $powershell -ArgumentList $arguments -Wait -PassThru
+  if ($child.ExitCode -ne 0) {
+    throw "WinDivert service install failed with exit code $($child.ExitCode); application replacement not started"
+  }
+  Write-InstallLog 'native handover accepted'
+}
+
 function Start-RuntimeAndVerify([string]$Exe, [string]$Label) {
   if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "$Label executable is missing" }
   $working = Split-Path -Parent $Exe
@@ -288,33 +325,92 @@ try {
     exit 0
   }
 
-  # Stage and hash-verify the incoming binary before touching the live runtime.
-  New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+  $nativeProperty = $manifest.PSObject.Properties['windivert_stack_enabled']
+  if ($nativeProperty -and [bool]$nativeProperty.Value -ne [bool]$WinDivertPayloadRoot) {
+    throw 'WinDivert payload admission mismatch'
+  }
+
   $staged = "$targetExe.installing"
   $old = "$targetExe.old"
-  Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-  Copy-Item -LiteralPath $payloadExe -Destination $staged -Force
-  if ((Get-Sha256 $staged) -ine $manifest.application_sha256) { throw 'staged application SHA256 verification failed' }
-  Write-InstallLog 'incoming application staged and verified before runtime handover'
-
   $previousRuntimeActive = @(Get-RecoveryBackups).Count -gt 0
   $targetExistedBefore = Test-Path -LiteralPath $targetExe -PathType Leaf
-  $handoverStarted = $false
+  $previousStopped = $false
+  $nativeAccepted = $false
+  $rollbackVerified = $false
+  $replacementStarted = $false
+  $previousMoved = $false
+  $incomingMoved = $false
+  $previousManifest = Join-Path $InstallRoot 'build_manifest.json'
+  $manifestBackup = Join-Path $PayloadRoot 'previous-build-manifest.json'
+  $manifestExisted = Test-Path -LiteralPath $previousManifest -PathType Leaf
+  $manifestPublished = $false
+  $repair = Join-Path $InstallRoot 'Arvectum Proxy Launcher Repair.exe'
+  $repairStaged = Join-Path $PayloadRoot 'incoming-repair.exe'
+  $repairBackup = Join-Path $PayloadRoot 'previous-repair.exe'
+  $repairExisted = Test-Path -LiteralPath $repair -PathType Leaf
+  $repairChanged = $false
+  $repairNeedsCopy = $false
+  if ($WinDivertPayloadRoot) {
+    if (-not $RepairInstallerSource -or -not (Test-Path -LiteralPath $RepairInstallerSource -PathType Leaf)) {
+      throw 'native handover requires the repair installer source'
+    }
+    $repairNeedsCopy = -not (Test-ExactPath $RepairInstallerSource $repair)
+    if ($repairNeedsCopy) {
+      $repairHash = Get-Sha256 $RepairInstallerSource
+      Copy-Item -LiteralPath $RepairInstallerSource -Destination $repairStaged
+      if ((Get-Sha256 $repairStaged) -ine $repairHash) { throw 'staged repair installer mismatch' }
+      if ($repairExisted) {
+        Copy-Item -LiteralPath $repair -Destination $repairBackup
+        if ((Get-Sha256 $repairBackup) -ine (Get-Sha256 $repair)) { throw 'repair backup mismatch' }
+      }
+    }
+  }
+  if ($WinDivertPayloadRoot -and $manifestExisted) {
+    if (Test-Path -LiteralPath $manifestBackup) { throw 'manifest backup already exists' }
+    Copy-Item -LiteralPath $previousManifest -Destination $manifestBackup
+    if ((Get-Sha256 $manifestBackup) -ine (Get-Sha256 $previousManifest)) { throw 'previous manifest backup mismatch' }
+  }
 
   try {
-    $handoverStarted = $true
+    # Stage and hash-verify the incoming binary before touching the live runtime.
+    New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
+    $staged = "$targetExe.installing"
+    $old = "$targetExe.old"
+    Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
+    Copy-Item -LiteralPath $payloadExe -Destination $staged -Force
+    if ((Get-Sha256 $staged) -ine $manifest.application_sha256) { throw 'staged application SHA256 verification failed' }
+    Write-InstallLog 'incoming application staged and verified before runtime handover'
+
     Invoke-PreviousRollback $previousExe
+    $previousStopped = $true
     Remove-StaleRecoveryRun $previousExe
     Assert-RecoverySafe $previousExe
     Clear-StaleMaintenanceState $targetExe
+    Invoke-WinDivertHandover $manifest
+    $nativeAccepted = [bool]$WinDivertPayloadRoot
 
+    $replacementStarted = $true
     if (Test-Path -LiteralPath $old -PathType Leaf) { Remove-Item -LiteralPath $old -Force }
     if ($targetExistedBefore -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
       Move-Item -LiteralPath $targetExe -Destination $old -Force
+      $previousMoved = $true
     }
     Move-Item -LiteralPath $staged -Destination $targetExe -Force
+    $incomingMoved = $true
     if ((Get-Sha256 $targetExe) -ine $manifest.application_sha256) { throw 'final application SHA256 verification failed' }
 
+    if ($WinDivertPayloadRoot) {
+      $manifestPublished = $true
+      Copy-Item -LiteralPath (Join-Path $PayloadRoot 'build_manifest.json') -Destination $previousManifest -Force
+      if ((Get-Sha256 $previousManifest) -ine (Get-Sha256 (Join-Path $PayloadRoot 'build_manifest.json'))) {
+        throw 'installed manifest verification failed'
+      }
+    }
+    if ($repairNeedsCopy) {
+      $repairChanged = $true
+      Copy-Item -LiteralPath $repairStaged -Destination $repair -Force
+      if ((Get-Sha256 $repair) -ine $repairHash) { throw 'final repair installer mismatch' }
+    }
     if ($previousRuntimeActive) {
       Start-RuntimeAndVerify $targetExe 'new-version'
     }
@@ -324,30 +420,53 @@ try {
   } catch {
     $handoverError = $_
     Write-InstallLog "transactional handover failure: $($handoverError.Exception.Message)"
-    Stop-TargetRuntimeBestEffort $targetExe
+    if ($incomingMoved) { Stop-TargetRuntimeBestEffort $targetExe }
 
     try {
-      if (Test-Path -LiteralPath $targetExe -PathType Leaf) {
+      if ($incomingMoved -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
         Remove-Item -LiteralPath $targetExe -Force -ErrorAction Stop
       }
-      if ($targetExistedBefore -and (Test-Path -LiteralPath $old -PathType Leaf)) {
+      if ($previousMoved -and (Test-Path -LiteralPath $old -PathType Leaf)) {
         Move-Item -LiteralPath $old -Destination $targetExe -Force
       }
       if (Test-Path -LiteralPath $staged -PathType Leaf) {
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
       }
+      if ($manifestPublished) {
+        if ($manifestExisted) {
+          Copy-Item -LiteralPath $manifestBackup -Destination $previousManifest -Force
+          if ((Get-Sha256 $previousManifest) -ine (Get-Sha256 $manifestBackup)) { throw 'manifest rollback mismatch' }
+        } else {
+          Remove-Item -LiteralPath $previousManifest -Force -ErrorAction SilentlyContinue
+        }
+      }
+      if ($repairChanged) {
+        if ($repairExisted) {
+          Copy-Item -LiteralPath $repairBackup -Destination $repair -Force
+          if ((Get-Sha256 $repair) -ine (Get-Sha256 $repairBackup)) { throw 'repair rollback mismatch' }
+        } else {
+          Remove-Item -LiteralPath $repair -Force -ErrorAction Stop
+        }
+      }
+      if (-not $replacementStarted) {
+        Write-InstallLog 'application replacement not started; previous executable preserved'
+      }
+      $rollbackVerified = $true
       Write-InstallLog 'transactional replacement rolled back'
     } catch {
       Write-InstallLog "application rollback error: $($_.Exception.Message)"
     }
 
-    if ($handoverStarted -and $previousRuntimeActive -and $previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
+    if ($previousStopped -and $rollbackVerified -and $previousRuntimeActive -and $previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
       try {
         Start-RuntimeAndVerify $previousExe 'previous-version recovery'
         Write-InstallLog 'previous runtime restored after failed handover'
       } catch {
         Write-InstallLog "CRITICAL: previous runtime restart failed after handover failure: $($_.Exception.Message)"
       }
+    }
+    if ($nativeAccepted) {
+      Write-InstallLog 'WARNING: native update succeeded before application failure; native rollback not verified'
     }
     throw $handoverError
   }

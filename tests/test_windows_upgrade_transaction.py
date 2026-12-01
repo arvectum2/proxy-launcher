@@ -1,0 +1,131 @@
+"""Execute upgrade_helper file operations with mocked native/runtime operations."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "installer/upgrade_helper.ps1"
+MOCKS = r"""
+$script:stopped = $false
+function Get-RecoveryBackups {
+  if ($env:APL_TEST_ACTIVE -eq '1' -and -not $script:stopped) { return 'synthetic-backup' }
+}
+function Get-RunValue([string]$Name) { return $null }
+function Invoke-PreviousRollback([string]$ExistingExe) {
+  Write-InstallLog 'FIXTURE previous rollback'
+  if ($env:APL_TEST_MODE -eq 'stop-fails') { throw 'synthetic previous rollback failure' }
+  $script:stopped = $true
+}
+function Remove-StaleRecoveryRun([string]$ExpectedExe) {}
+function Clear-StaleMaintenanceState([string]$ExpectedExe) {}
+function Start-RuntimeAndVerify([string]$Exe, [string]$Label) {
+  Write-InstallLog "FIXTURE restart $Label"
+  if ($Label -eq 'new-version' -and $env:APL_TEST_MODE -eq 'restart-fails') { throw 'synthetic restart failure' }
+  if ($Label -eq 'previous-version recovery' -and (Get-Sha256 $Exe) -ine $env:APL_TEST_PREVIOUS_SHA) { throw 'fixture old EXE not restored' }
+}
+function Stop-TargetRuntimeBestEffort([string]$Exe) { Write-InstallLog 'FIXTURE stop incoming' }
+function Start-Process([string]$FilePath, [string]$ArgumentList, [switch]$Wait, [switch]$PassThru) {
+  if ($FilePath -notlike '*\powershell.exe' -or $ArgumentList -notlike '* -Action Install -SourceDirectory *' -or
+      -not $Wait -or -not $PassThru -or -not $script:stopped) { throw 'unexpected native invocation' }
+  $old = Join-Path $InstallRoot 'Arvectum Proxy Launcher.exe'
+  if ($env:APL_TEST_PREVIOUS_SHA -and (Get-Sha256 $old) -ine $env:APL_TEST_PREVIOUS_SHA) { throw 'application replaced before native consent' }
+  Write-InstallLog 'FIXTURE native invocation'
+  return [pscustomobject]@{ExitCode = $(if ($env:APL_TEST_MODE -eq 'native-fails') { 1 } else { 0 })}
+}
+"""
+
+@unittest.skipUnless(os.name == "nt", "Windows PowerShell transaction fixture")
+class WindowsUpgradeTransactionTests(unittest.TestCase):
+    def run_case(self, mode, existing=True, active=False, corrupt=False):
+        with tempfile.TemporaryDirectory(prefix="apl-upgrade-transaction-") as td:
+            root = Path(td)
+            payload, target, local = (root / x for x in ("payload", "install", "local"))
+            native = payload / "windivert"
+            native.mkdir(parents=True)
+            target.mkdir()
+            local.mkdir()
+            exe = target / "Arvectum Proxy Launcher.exe"
+            mf = target / "build_manifest.json"
+            repair = target / "Arvectum Proxy Launcher Repair.exe"
+            old, old_mf, new = b"old executable", b'{"version":"0.2.16"}', b"new executable"
+            if existing:
+                exe.write_bytes(old)
+                mf.write_bytes(old_mf)
+                repair.write_bytes(b"old repair")
+            source = HELPER.read_text(encoding="utf-8-sig")
+            anchor = "try {\n  Write-InstallLog '=== INSTALL SESSION START'"
+            self.assertEqual(source.count(anchor), 1)
+            helper = payload / "upgrade_helper.ps1"
+            helper.write_text(source.replace(anchor, MOCKS+"\n"+anchor), encoding="utf-8-sig")
+            def put(path, data):
+                path.write_bytes(data)
+                return hashlib.sha256(data).hexdigest()
+            manifest = {
+                "version": "0.2.17", "source_commit": "a"*40,
+                "application_sha256": put(payload / exe.name, new),
+                "upgrade_helper_sha256": hashlib.sha256(helper.read_bytes()).hexdigest(),
+                "windivert_stack_enabled": True,
+                "windivert_service_helper_sha256": put(payload/"windivert_service_helper.ps1", b"fixture"),
+                "windivert_service_sha256": put(native/"ArvectumProxyWinDivertRoutingService.exe", b"service"),
+                "windivert_dependency_manifest_sha256": put(native/"windivert-dependency.json", b"dependency"),
+            }
+            (native/"windivert-stack-build.json").write_text(json.dumps({
+                "schema":"arvectum.proxy.windows-windivert-build.v1","version":"2.2.2",
+                "source_commit":"a"*40,
+                "service":{"filename":"ArvectumProxyWinDivertRoutingService.exe","sha256":manifest["windivert_service_sha256"]},
+                "dependency_manifest_sha256":manifest["windivert_dependency_manifest_sha256"]
+            }),encoding="utf-8")
+            repair_source = root / "incoming-setup.exe"
+            repair_source.write_bytes(b"new repair")
+            incoming = json.dumps(manifest).encode()
+            (payload/"build_manifest.json").write_bytes(incoming)
+            if corrupt:
+                (native/"windivert-dependency.json").write_bytes(b"corrupt")
+            env = dict(os.environ, LOCALAPPDATA=str(local), APL_TEST_MODE=mode,
+                       APL_TEST_ACTIVE="1" if active else "0",
+                       APL_TEST_PREVIOUS_SHA=hashlib.sha256(old).hexdigest() if existing else "")
+            ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            run = subprocess.run([str(ps),"-NoProfile","-File",str(helper),
+                "-PayloadRoot",str(payload),"-InstallRoot",str(target),
+                "-WinDivertPayloadRoot",str(native),"-RepairInstallerSource",str(repair_source)],
+                env=env,capture_output=True,timeout=30)
+            log = (local/"Arvectum/ProxyLauncher/install.log").read_text(encoding="utf-8-sig")
+            good = mode == "success" and not corrupt
+            self.assertEqual(run.returncode, 0 if good else 1, log)
+            self.assertEqual(exe.exists(), existing or good, log)
+            self.assertEqual(mf.exists(), existing or good, log)
+            if exe.exists():
+                self.assertEqual(exe.read_bytes(), new if good else old, log)
+                self.assertEqual(mf.read_bytes(), incoming if good else old_mf, log)
+            self.assertEqual(repair.exists(), existing or good, log)
+            if repair.exists():
+                self.assertEqual(repair.read_bytes(), b"new repair" if good else b"old repair", log)
+            for suffix in (".installing",".old"):
+                self.assertFalse(Path(str(exe)+suffix).exists(),log)
+            if mode == "stop-fails" or corrupt:
+                self.assertNotIn("FIXTURE native invocation",log)
+            if mode == "native-fails":
+                self.assertIn("application replacement not started; previous executable preserved",log)
+                self.assertNotIn("FIXTURE stop incoming",log)
+            if active and mode in ("native-fails","restart-fails"):
+                self.assertIn("FIXTURE restart previous-version recovery",log)
+            if mode == "stop-fails":
+                self.assertNotIn("FIXTURE restart",log)
+            if mode == "restart-fails":
+                self.assertIn("FIXTURE stop incoming",log)
+                self.assertIn("native rollback not verified",log)
+            if good:
+                self.assertIn("native handover accepted",log)
+                self.assertIn("transactional runtime handover committed",log)
+
+    def test_active_rejection(self): self.run_case("native-fails",active=True)
+    def test_inactive_rejection(self): self.run_case("native-fails")
+    def test_fresh_rejection(self): self.run_case("native-fails",existing=False)
+    def test_old_stop_failure(self): self.run_case("stop-fails",active=True)
+    def test_dependency_failure(self): self.run_case("success",active=True,corrupt=True)
+    def test_success(self): self.run_case("success",active=True)
+    def test_restart_failure(self): self.run_case("restart-fails",active=True)
