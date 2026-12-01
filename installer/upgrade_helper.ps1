@@ -237,7 +237,15 @@ function Get-NativeHandoverIdentity {
   # elevated rollback or to trust a user-writable service image.
   $common = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -Name 'Common AppData' -ErrorAction Stop).'Common AppData'
   if (-not $common -or $common -ine $env:ProgramData) { throw 'native common data path unavailable or inconsistent' }
-  $root = Join-Path $common 'Arvectum\ProxyLauncher'
+  $programFiles = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion' -Name 'ProgramFilesDir' -ErrorAction Stop).ProgramFilesDir
+  if (-not $programFiles -or $programFiles -ine $env:ProgramFiles) { throw 'native program files path unavailable or inconsistent' }
+  $legacy = Join-Path $common 'Arvectum\ProxyLauncher'
+  $protected = Join-Path $programFiles 'Arvectum-WinDivert'
+  $legacyPresent = (Test-Path -LiteralPath (Join-Path $legacy 'WinDivert')) -or
+    (Test-Path -LiteralPath (Join-Path $legacy 'windivert-stack.json'))
+  $protectedPresent = Test-Path -LiteralPath $protected
+  if ($legacyPresent -and $protectedPresent) { throw 'ambiguous native handover layouts' }
+  $root = if ($legacyPresent) { $legacy } else { $protected }
   $stack = Join-Path $root 'WinDivert'
   $marker = Join-Path $root 'windivert-stack.json'
   $svc = Get-CimInstance Win32_Service -Filter "Name='ArvectumProxyWinDivertRouting'" -ErrorAction Stop

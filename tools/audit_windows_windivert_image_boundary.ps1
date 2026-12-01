@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param()
 $ErrorActionPreference = 'Stop'
 
@@ -48,7 +48,13 @@ function Inspect-ImagePath([string]$Path,[bool]$Directory,[bool]$Ancestor) {
 }
 
 $common = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonApplicationData)
-$root = Join-Path $common 'Arvectum\ProxyLauncher\WinDivert'
+$legacy = Join-Path $common 'Arvectum\ProxyLauncher'
+$protected = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'Arvectum-WinDivert'
+$legacyPresent = (Test-Path -LiteralPath (Join-Path $legacy 'WinDivert')) -or
+    (Test-Path -LiteralPath (Join-Path $legacy 'windivert-stack.json'))
+if ($legacyPresent -and (Test-Path -LiteralPath $protected)) { throw 'Ambiguous installed native layouts.' }
+$product = if ($legacyPresent) { $legacy } else { $protected }
+$root = Join-Path $product 'WinDivert'
 $marker = Join-Path (Split-Path -Parent $root) 'windivert-stack.json'
 $expected = @('ArvectumProxyWinDivertRoutingService.exe','WinDivert.dll','WinDivert64.sys','WinDivert-LICENSE','windivert-dependency.json')
 $checks = @()

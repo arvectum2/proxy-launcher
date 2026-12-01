@@ -24,7 +24,12 @@ $CommonApplicationData = [Environment]::GetFolderPath(
 if ([string]::IsNullOrWhiteSpace($CommonApplicationData)) {
     throw "Windows CommonApplicationData path is unavailable."
 }
-$ProductRoot = Join-Path $CommonApplicationData "Arvectum\ProxyLauncher"
+$LegacyProductRoot = Join-Path $CommonApplicationData "Arvectum\ProxyLauncher"
+$ProgramFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+if (-not $ProgramFiles) { throw "Windows Program Files path unavailable." }
+$ProtectedProductRoot = Join-Path $ProgramFiles "Arvectum-WinDivert"
+$ProductRoot = $LegacyProductRoot
+$ProtectedLayout = $false
 $InstallRoot = Join-Path $ProductRoot "WinDivert"
 $InstalledDriverPath = Join-Path $InstallRoot "WinDivert64.sys"
 $MarkerPath = Join-Path $ProductRoot "windivert-stack.json"
@@ -370,6 +375,7 @@ function Write-Marker {
     if (Test-Path -LiteralPath $temporary) { throw "Marker staging path already exists." }
     try {
         [IO.File]::WriteAllText($temporary, $json, $utf8)
+        Set-OwnedImageFileAcl $temporary
         Move-Item -LiteralPath $temporary -Destination $MarkerPath -Force
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary -Force }
@@ -401,9 +407,116 @@ function Assert-PlainPath([string]$Path) {
     }
 }
 
+function Select-NativeLayout {
+    # Never migrate or adopt arbitrary paths from the mutable marker.
+    Assert-PlainPath $LegacyProductRoot
+    Assert-PlainPath $ProtectedProductRoot
+    $legacy = (Test-Path -LiteralPath (Join-Path $LegacyProductRoot "WinDivert")) -or
+        (Test-Path -LiteralPath (Join-Path $LegacyProductRoot "windivert-stack.json"))
+    $protected = Test-Path -LiteralPath $ProtectedProductRoot
+    if ($legacy -and $protected) { throw "Ambiguous native layouts; explicit recovery required." }
+    $script:ProtectedLayout = -not $legacy
+    $script:ProductRoot = if ($legacy) { $LegacyProductRoot } else { $ProtectedProductRoot }
+    $script:InstallRoot = Join-Path $ProductRoot "WinDivert"
+    $script:MarkerPath = Join-Path $ProductRoot "windivert-stack.json"
+    $script:InstalledDriverPath = Join-Path $InstallRoot "WinDivert64.sys"
+    Assert-PlainPath $ProductRoot
+}
+
+function New-ImageAcl([bool]$Directory) {
+    $acl = if ($Directory) { New-Object Security.AccessControl.DirectorySecurity } else {
+        New-Object Security.AccessControl.FileSecurity
+    }
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier("S-1-5-32-544")))
+    $inherit = if ($Directory) { "ContainerInherit,ObjectInherit" } else { "None" }
+    foreach ($sidText in @("S-1-5-18","S-1-5-32-544","S-1-5-32-545")) {
+        $sid = New-Object Security.Principal.SecurityIdentifier($sidText)
+        $rights = if ($sidText -eq "S-1-5-32-545") { "ReadAndExecute" } else { "FullControl" }
+        $rule = New-Object Security.AccessControl.FileSystemAccessRule(
+            $sid,$rights,$inherit,"None","Allow")
+        $acl.AddAccessRule($rule)
+    }
+    return $acl
+}
+
+function Assert-ImageAcl([string]$Path,[bool]$Directory) {
+    Assert-PlainPath $Path
+    $actual = if ($Directory) { [IO.Directory]::GetAccessControl($Path) } else { [IO.File]::GetAccessControl($Path) }
+    Assert-ImageAclDescriptor $actual $Directory
+}
+
+function Assert-ImageAclDescriptor($actual,[bool]$Directory) {
+    if (-not $actual.AreAccessRulesProtected -or
+        $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne "S-1-5-32-544") {
+        throw "Protected native image owner or inheritance mismatch."
+    }
+    $rules = @($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    $expected = @((New-ImageAcl $Directory).GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
+    if ($rules.Count -ne $expected.Count) { throw "Protected native image ACE count mismatch." }
+    foreach ($rule in $expected) {
+        $matches = @($rules | Where-Object {
+            $_.IdentityReference.Value -eq $rule.IdentityReference.Value -and
+            $_.FileSystemRights -eq $rule.FileSystemRights -and
+            $_.AccessControlType -eq $rule.AccessControlType -and
+            $_.InheritanceFlags -eq $rule.InheritanceFlags -and
+            $_.PropagationFlags -eq $rule.PropagationFlags -and -not $_.IsInherited
+        })
+        if ($matches.Count -ne 1) { throw "Protected native image ACE mismatch." }
+    }
+}
+
+function Assert-ImageAncestors {
+    # Conservative ancestor review, not effective AccessCheck.
+    $cursor = $ProgramFiles
+    $trusted = @("S-1-5-18","S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+    while ($cursor) {
+        Assert-PlainPath $cursor
+        $acl = [IO.Directory]::GetAccessControl($cursor)
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+            throw "Untrusted protected native ancestor owner."
+        }
+        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq "Allow" -and $rule.IdentityReference.Value -notin $trusted -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ([long]$rule.FileSystemRights -band 0x500D0040)) {
+                throw "Untrusted protected native ancestor mutation grant."
+            }
+        }
+        $next = Split-Path -Parent $cursor
+        if ($next -eq $cursor) { break }
+        $cursor = $next
+    }
+}
+
+function Initialize-ImageRoot {
+    if (-not $ProtectedLayout) { return }
+    Assert-ImageAncestors
+    if (-not (Test-Path -LiteralPath $ProductRoot)) {
+        [IO.Directory]::CreateDirectory($ProductRoot,(New-ImageAcl $true)) | Out-Null
+    }
+    Assert-ImageAcl $ProductRoot $true
+}
+
+function Set-OwnedImageFileAcl([string]$Path) {
+    if (-not $ProtectedLayout) { return }
+    Assert-PlainPath $Path
+    [IO.File]::SetAccessControl($Path,(New-ImageAcl $false))
+    Assert-ImageAcl $Path $false
+}
+
 function Get-InstalledSnapshot {
     Assert-PlainPath $InstallRoot
     Assert-PlainPath $MarkerPath
+    if ($ProtectedLayout -and (Test-Path -LiteralPath $ProductRoot)) {
+        Assert-ImageAncestors
+        Assert-ImageAcl $ProductRoot $true
+        $unexpected = @(Get-ChildItem -LiteralPath $ProductRoot -Force | Where-Object {
+            $_.Name -notin @("WinDivert","windivert-stack.json")
+        })
+        if ($unexpected.Count) { throw "Unexpected protected native product files." }
+    }
     Assert-OwnedServiceIdentity
     $service = Get-OwnedService
     $hasRoot = Test-Path -LiteralPath $InstallRoot
@@ -424,6 +537,11 @@ function Get-InstalledSnapshot {
         $_.PSIsContainer -or $_.Name -notin $expectedFiles
     }).Count) { throw "Unexpected files in existing WinDivert stack." }
     foreach ($name in $expectedFiles) { Assert-PlainPath (Join-Path $InstallRoot $name) }
+    if ($ProtectedLayout) {
+        Assert-ImageAcl $InstallRoot $true
+        Assert-ImageAcl $MarkerPath $false
+        foreach ($name in $expectedFiles) { Assert-ImageAcl (Join-Path $InstallRoot $name) $false }
+    }
     $old = Verify-Source -Directory $InstallRoot
     $marker = Get-Content -LiteralPath $MarkerPath -Raw | ConvertFrom-Json
     if ($marker.schema -cne "arvectum.proxy.windows-windivert-stack.v1" -or
@@ -644,14 +762,23 @@ function Install-Stack {
         } else {
             Write-NativeRecoveryReceipt $backup $null $staged $build
             $mutationStarted = $true
-            New-Item -ItemType Directory -Path $InstallRoot | Out-Null
-            $freshRootCreated = $true
+            Initialize-ImageRoot
+            if ($ProtectedLayout) {
+                [IO.Directory]::CreateDirectory($InstallRoot,(New-ImageAcl $true)) | Out-Null
+                $freshRootCreated = $true
+                Assert-ImageAcl $InstallRoot $true
+            } else {
+                New-Item -ItemType Directory -Path $InstallRoot | Out-Null
+                $freshRootCreated = $true
+            }
             foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
                 Copy-Item -LiteralPath (Join-Path $incoming $name) -Destination (Join-Path $InstallRoot $name)
+                Set-OwnedImageFileAcl (Join-Path $InstallRoot $name)
             }
             New-StackService
             $freshServiceCreated = $true
         }
+        Set-OwnedImageFileAcl $servicePath
         Assert-Sha256 $servicePath $verified.service_sha256 | Out-Null
         Start-StackService
         Write-Marker -Verified $verified
@@ -673,6 +800,8 @@ function Install-Stack {
                     Assert-PlainPath $servicePath
                     Copy-Item -LiteralPath (Join-Path $backup $ServiceFile) -Destination $servicePath -Force
                     Copy-Item -LiteralPath (Join-Path $backup "windivert-stack.json") -Destination $MarkerPath -Force
+                    Set-OwnedImageFileAcl $servicePath
+                    Set-OwnedImageFileAcl $MarkerPath
                     Assert-Sha256 $servicePath $previous.service_hash | Out-Null
                     Assert-Sha256 $MarkerPath $previous.marker_hash | Out-Null
                     if ($previous.running) { Start-StackService }
@@ -747,6 +876,11 @@ function Uninstall-Stack {
     Remove-Item -LiteralPath $InstallRoot -Force
     Remove-Item -LiteralPath $MarkerPath -Force
     if ($null -ne (Get-InstalledSnapshot)) { throw "Native uninstall readback not empty." }
+    if ($ProtectedLayout) {
+        Assert-ImageAcl $ProductRoot $true
+        if (@(Get-ChildItem -LiteralPath $ProductRoot -Force).Count) { throw "Protected native root not empty." }
+        Remove-Item -LiteralPath $ProductRoot
+    }
     Write-Output "ARVECTUM_WINDIVERT_STACK_UNINSTALLED"
 }
 
@@ -776,6 +910,7 @@ try {
             $lifecycleLock = Enter-NativeLifecycle
             Assert-NoPendingNativeRollback
         }
+        Select-NativeLayout
         switch ($Action) {
             "Install" { Install-Stack }
             "Uninstall" { Uninstall-Stack }

@@ -13,8 +13,10 @@ $BuildManifest = Join-Path $ArtifactRoot 'windivert-stack-build.json'
 $ResultPath = Join-Path $ArtifactRoot 'service-acceptance.result'
 $ServiceName = 'ArvectumProxyWinDivertRouting'
 $DriverServiceName = 'WinDivert'
-$MarkerPath = Join-Path $env:ProgramData 'Arvectum\ProxyLauncher\windivert-stack.json'
-$InstallRoot = Join-Path $env:ProgramData 'Arvectum\ProxyLauncher\WinDivert'
+# This acceptance owns a fresh stack in a disposable Windows VM.
+$ProductRoot = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)) 'Arvectum-WinDivert'
+$MarkerPath = Join-Path $ProductRoot 'windivert-stack.json'
+$InstallRoot = Join-Path $ProductRoot 'WinDivert'
 
 Remove-Item $ResultPath -Force -ErrorAction SilentlyContinue
 

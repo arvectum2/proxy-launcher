@@ -20,6 +20,7 @@ $script:running = $env:APL_FIXTURE_RUNNING -eq "1"
 $script:startCount = 0
 function Test-Elevated { return $true }
 function Assert-Elevated {}
+function Select-NativeLayout {}
 function Enter-NativeLifecycle { return $null }
 function Get-MaintenanceRoot { return $env:APL_FIXTURE_ROOT }
 function Assert-OwnedServiceIdentity {
@@ -260,3 +261,86 @@ Write-Output "ACL READ PASS"
                 env=dict(os.environ,APL_FIXTURE_ROOT=str(root)),capture_output=True,timeout=30)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertIn(b"ACL READ PASS",result.stdout)
+
+    def test_protected_layout_and_acl_descriptor(self):
+        with tempfile.TemporaryDirectory(prefix="apl-native-image-layout-") as td:
+            root=Path(td)
+            source=HELPER.read_text(encoding="utf-8-sig")
+            anchor='try {\n    if ($Action -in @("Install", "Uninstall")'
+            script=root/"layout-fixture.ps1"
+            script.write_text(source[:source.index(anchor)]+r"""
+$LegacyProductRoot = Join-Path $env:APL_FIXTURE_ROOT "legacy"
+$ProtectedProductRoot = Join-Path $env:APL_FIXTURE_ROOT "protected"
+Select-NativeLayout
+if (-not $ProtectedLayout -or $ProductRoot -ne $ProtectedProductRoot) { throw "fresh selection mismatch" }
+New-Item -ItemType Directory -Path $LegacyProductRoot | Out-Null
+Select-NativeLayout
+if (-not $ProtectedLayout) { throw "empty legacy parent selected" }
+New-Item -ItemType File -Path (Join-Path $LegacyProductRoot "windivert-stack.json") | Out-Null
+Select-NativeLayout
+if ($ProtectedLayout -or $ProductRoot -ne $LegacyProductRoot) { throw "legacy selection mismatch" }
+New-Item -ItemType Directory -Path $ProtectedProductRoot | Out-Null
+$rejected=$false
+try { Select-NativeLayout } catch { $rejected=$true }
+if (-not $rejected) { throw "ambiguous layout accepted" }
+foreach ($directory in @($true,$false)) {
+    $acl=New-ImageAcl $directory
+    Assert-ImageAclDescriptor $acl $directory
+    $sid=New-Object Security.Principal.SecurityIdentifier("S-1-5-32-545")
+    $rule=New-Object Security.AccessControl.FileSystemAccessRule($sid,"Write","Allow")
+    $acl.AddAccessRule($rule)
+    $rejected=$false
+    try { Assert-ImageAclDescriptor $acl $directory } catch { $rejected=$true }
+    if (-not $rejected) { throw "writable image accepted" }
+    $acl=New-ImageAcl $directory
+    $acl.SetOwner($sid)
+    $rejected=$false
+    try { Assert-ImageAclDescriptor $acl $directory } catch { $rejected=$true }
+    if (-not $rejected) { throw "untrusted owner accepted" }
+}
+Write-Output "LAYOUT AND ACL PASS"
+""",encoding="utf-8-sig")
+            ps=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            result=subprocess.run([str(ps),"-NoProfile","-File",str(script),"-Action","Status"],
+                                  env=dict(os.environ,APL_FIXTURE_ROOT=str(root)),capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn(b"LAYOUT AND ACL PASS",result.stdout)
+
+    def test_bounded_archive_download_retry(self):
+        with tempfile.TemporaryDirectory(prefix="apl-native-download-") as td:
+            root=Path(td)
+            source=(ROOT/"tools/stage_windows_windivert.ps1").read_text(encoding="utf-8-sig")
+            start=source.index("function Receive-PinnedArchive")
+            end=source.index("$TempRoot = Join-Path",start)
+            script=root/"download-fixture.ps1"
+            script.write_text(source[start:end]+r"""
+$ErrorActionPreference="Stop"
+$ReleaseUrl="https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip"
+$script:count=0
+$script:failures=2
+function Start-Sleep([int]$Seconds) {}
+function Invoke-WebRequest([string]$Uri,[string]$OutFile,[switch]$UseBasicParsing,[int]$TimeoutSec) {
+    $script:count++
+    if ($TimeoutSec -ne 90) { throw "unbounded request" }
+    if ($script:count -eq 1 -and $Uri -cne $ReleaseUrl) { throw "first URL mismatch" }
+    if ($script:count -gt 1 -and -not $Uri.StartsWith($ReleaseUrl+"?apl_retry=")) { throw "retry URL mismatch" }
+    if (Test-Path -LiteralPath $OutFile) { throw "partial retained" }
+    [IO.File]::WriteAllText($OutFile,"fixture")
+    if ($script:count -le $script:failures) { throw "synthetic network failure" }
+}
+$path=Join-Path $env:APL_FIXTURE_ROOT "archive.zip"
+Receive-PinnedArchive $path
+if ($count -ne 3 -or [IO.File]::ReadAllText($path) -ne "fixture") { throw "retry failed" }
+Remove-Item -LiteralPath $path
+$script:count=0
+$script:failures=9
+$rejected=$false
+try { Receive-PinnedArchive $path } catch { $rejected=$_.Exception.Message -like "*after three attempts*" }
+if (-not $rejected -or $count -ne 3 -or (Test-Path -LiteralPath $path)) { throw "retry exhaustion failed" }
+Write-Output "RETRY PASS"
+""",encoding="utf-8-sig")
+            ps=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            result=subprocess.run([str(ps),"-NoProfile","-File",str(script)],
+                                  env=dict(os.environ,APL_FIXTURE_ROOT=str(root)),capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn(b"RETRY PASS",result.stdout)
