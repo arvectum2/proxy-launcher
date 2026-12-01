@@ -232,6 +232,9 @@ begin
           ExpandConstant('{srcexe}') + '"';
     end;
 #endif
+#ifdef SignedWinDivertHelper
+  Result := Result + ' -RequireSignedWinDivertHelper';
+#endif
   if Extra <> '' then
     Result := Result + ' ' + Extra;
 end;
@@ -334,8 +337,13 @@ begin
     exit;
   end;
   PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+#ifdef SignedWinDivertHelper
+  Arguments := '-NoProfile -ExecutionPolicy AllSigned "' + HelperPath +
+    '" -Action Uninstall -RequireSignedPayload';
+#else
   Arguments := '-NoProfile -ExecutionPolicy Bypass "' + HelperPath +
     '" -Action Uninstall';
+#endif
   Result := ShellExec('runas', PowerShell, Arguments, '', SW_HIDE,
     ewWaitUntilTerminated, ExitCode);
   if (not Result) or (ExitCode <> 0) then begin

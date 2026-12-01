@@ -78,7 +78,12 @@ def test_dependency_is_exact_hash_and_signer_pinned():
         "043589F75FCE2795E7F2CC3E526D46784D5DDAB3"
         in text
     )
-    assert "Get-AuthenticodeSignature" not in text
+    # Third-party driver pinning remains unchanged; Authenticode validation
+    # is separately required for the governed first-party signed path.
+    verify = text[text.index("function Verify-Source"):text.index("function Get-InstalledSnapshot")]
+    assert "Get-AuthenticodeSignature" not in verify
+    assert "Get-EmbeddedSignerThumbprint" in verify
+    assert "Get-AuthenticodeSignature" in text[text.index("function Get-GovernedNativeSigner"):text.index("function Invoke-SelfElevated")]
     assert "CreateFromSignedFile" in text
     assert "Get-EmbeddedSignerThumbprint" in text
 

@@ -29,7 +29,9 @@ class WindowsInstallerWdacInvocationTests(unittest.TestCase):
         helper = Path("installer/upgrade_helper.ps1").read_text(encoding="utf-8")
         windivert = helper[helper.index("function Invoke-WinDivertHandover"):
                           helper.index("function Start-RuntimeAndVerify")]
-        self.assertIn("-ExecutionPolicy Bypass", windivert)
+        self.assertIn("$policy = if ($signed) { 'AllSigned' } else { 'Bypass' }", windivert)
+        self.assertIn("Assert-SignedWinDivertPayload $Manifest", windivert)
+        self.assertIn(" -RequireSignedPayload", windivert)
         self.assertIn("Start-Process -FilePath $powershell", windivert)
         self.assertNotIn(" -File ", windivert)
 

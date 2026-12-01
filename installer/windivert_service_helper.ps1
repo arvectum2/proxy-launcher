@@ -4,7 +4,8 @@ param(
     [ValidateSet("Install", "Status", "Uninstall")]
     [string]$Action,
     [string]$SourceDirectory,
-    [string]$SourceCommit = ""
+    [string]$SourceCommit = "",
+    [switch]$RequireSignedPayload
 )
 
 $ErrorActionPreference = "Stop"
@@ -53,11 +54,35 @@ function Write-Diagnostic {
     catch {}
 }
 
+function Get-GovernedNativeSigner([string]$Path) {
+    Assert-PlainPath $Path
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status.ToString() -cne 'Valid' -or -not $signature.SignerCertificate) {
+        throw "Governed native signature is missing or invalid."
+    }
+    $thumbprint = $signature.SignerCertificate.Thumbprint.ToUpperInvariant()
+    if ($thumbprint -cnotmatch '^[A-F0-9]{40}$') { throw "Invalid native signer identity." }
+    return $thumbprint
+}
+
+function Assert-GovernedNativeSigner([string]$Path) {
+    if (-not $RequireSignedPayload) { return }
+    $signer = Get-GovernedNativeSigner $PSCommandPath
+    if ((Get-GovernedNativeSigner $Path) -cne $signer) {
+        throw "Governed native signer mismatch."
+    }
+}
+
 function Invoke-SelfElevated {
     $powershell = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
     $escapedScript = $PSCommandPath.Replace('"', '""')
-    $arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Action {1}' -f
-        $escapedScript, $Action
+    $policy = if ($RequireSignedPayload) { 'AllSigned' } else { 'Bypass' }
+    $arguments = '-NoProfile -ExecutionPolicy {0} -File "{1}" -Action {2}' -f
+        $policy, $escapedScript, $Action
+    if ($RequireSignedPayload) {
+        Get-GovernedNativeSigner $PSCommandPath | Out-Null
+        $arguments += ' -RequireSignedPayload'
+    }
     if ($SourceDirectory) {
         $escapedSource = $SourceDirectory.Replace('"', '""')
         $arguments += ' -SourceDirectory "{0}"' -f $escapedSource
@@ -770,6 +795,7 @@ function Install-Stack {
     if (-not $SourceDirectory) { throw "SourceDirectory is required for Install." }
     Assert-Elevated
     $verified = Verify-Source -Directory $SourceDirectory
+    Assert-GovernedNativeSigner (Join-Path $verified.source $ServiceFile)
     $build = Get-Content -LiteralPath (Join-Path $verified.source "windivert-stack-build.json") -Raw | ConvertFrom-Json
     if ($SourceCommit -cnotmatch '^[0-9a-f]{40}$' -or
         $build.schema -cne "arvectum.proxy.windows-windivert-build.v1" -or
@@ -780,6 +806,7 @@ function Install-Stack {
     }
     Assert-NoForeignWinDivertDriverService
     $previous = Get-InstalledSnapshot
+    if ($null -ne $previous) { Assert-GovernedNativeSigner (Join-Path $InstallRoot $ServiceFile) }
     if ($null -ne $previous -and $previous.running -and
         $previous.source_commit -ceq $SourceCommit -and
         $previous.service_hash -ieq $verified.service_sha256 -and
@@ -808,6 +835,7 @@ function Install-Stack {
             Copy-Item -LiteralPath $file -Destination (Join-Path $incoming $name)
         }
         $staged = Verify-Source -Directory $incoming
+        Assert-GovernedNativeSigner (Join-Path $incoming $ServiceFile)
         if ($staged.service_sha256 -ine $verified.service_sha256 -or
             $staged.dll_sha256 -ine $verified.dll_sha256 -or
             $staged.driver_sha256 -ine $verified.driver_sha256 -or
@@ -855,6 +883,7 @@ function Install-Stack {
         }
         Set-OwnedImageFileAcl $servicePath
         Assert-Sha256 $servicePath $verified.service_sha256 | Out-Null
+        Assert-GovernedNativeSigner $servicePath
         Start-StackService
         Write-Marker -Verified $verified
         $installed = Get-InstalledSnapshot
@@ -879,6 +908,7 @@ function Install-Stack {
                     Set-OwnedImageFileAcl $MarkerPath
                     Assert-Sha256 $servicePath $previous.service_hash | Out-Null
                     Assert-Sha256 $MarkerPath $previous.marker_hash | Out-Null
+                    Assert-GovernedNativeSigner $servicePath
                     if ($previous.running) { Start-StackService }
                     $restored = Get-InstalledSnapshot
                     if ($null -eq $restored -or $restored.running -ne $previous.running -or $restored.service_hash -ine $previous.service_hash -or
@@ -988,6 +1018,7 @@ try {
         exit 0
     }
 
+    if ($RequireSignedPayload) { Get-GovernedNativeSigner $PSCommandPath | Out-Null }
     Write-Diagnostic "lifecycle start"
     $lifecycleLock = $null
     try {

@@ -188,6 +188,18 @@ jobs:
             -BuildResultPath 'out\public-signed\build-result.json' `
             -WinDivertStackBundle 'out/windows-windivert-stack'
 
+      - name: Sign canonical maintenance helper in isolated CI
+        shell: pwsh
+        run: |
+          $helper = Join-Path $env:RUNNER_TEMP 'windivert_service_helper.ps1'
+          Copy-Item -LiteralPath 'installer/windivert_service_helper.ps1' -Destination $helper
+          $cert = Get-Item -LiteralPath 'Cert:\CurrentUser\My\${{ steps.test_cert.outputs.thumbprint }}'
+          $signature = Set-AuthenticodeSignature -LiteralPath $helper -Certificate $cert -HashAlgorithm SHA256
+          if ($signature.Status.ToString() -cne 'Valid') { throw 'Ephemeral helper signature invalid.' }
+          if ($signature.SignerCertificate.Thumbprint -ine $cert.Thumbprint) { throw 'Ephemeral helper signer mismatch.' }
+          # Only this ephemeral CI certificate; never install publisher trust on a customer host.
+          Import-Certificate -FilePath (Join-Path $env:RUNNER_TEMP 'arvectum-rel016-ci.cer') -CertStoreLocation 'Cert:\CurrentUser\TrustedPublisher' | Out-Null
+
       - name: Build installer from exact signed application bytes
         id: signed_installer
         shell: pwsh
@@ -201,7 +213,22 @@ jobs:
             -PortableZip $portable `
             -BuildResultPath 'out\public-signed\build-result.json' `
             -ExpectedApplicationSha256 $appHash `
-            -WinDivertStackBundle 'out\windows-windivert-stack'
+            -WinDivertStackBundle 'out\windows-windivert-stack' `
+            -SignedWinDivertHelper (Join-Path $env:RUNNER_TEMP 'windivert_service_helper.ps1')
+
+      - name: Verify exact signed maintenance helper
+        shell: pwsh
+        run: |
+          $path = 'out/installer-payload/windivert_service_helper.ps1'
+          $m = Get-Content 'out/installer-payload/build_manifest.json' -Raw | ConvertFrom-Json
+          $sig = Get-AuthenticodeSignature -LiteralPath $path
+          if (-not $m.windivert_helper_authenticode_signed -or $sig.Status.ToString() -cne 'Valid' -or
+              $sig.SignerCertificate.Thumbprint -ine $m.windivert_helper_signer_thumbprint -or
+              (Get-FileHash -LiteralPath $path).Hash -ine $m.windivert_service_helper_sha256) {
+            throw 'Signed helper manifest binding failed.'
+          }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy AllSigned -File $path -Action Status -RequireSignedPayload
+          if ($LASTEXITCODE) { throw 'AllSigned helper status failed.' }
 
       - name: Sign and verify final installer after compilation
         shell: pwsh
@@ -260,6 +287,7 @@ jobs:
           $thumbprint = '${{ steps.test_cert.outputs.thumbprint }}'
           if ($thumbprint) {
             Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumbprint" -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "Cert:\CurrentUser\TrustedPublisher\$thumbprint" -Force -ErrorAction SilentlyContinue
             Remove-Item -LiteralPath "Cert:\LocalMachine\Root\$thumbprint" -Force -ErrorAction SilentlyContinue
           }
 

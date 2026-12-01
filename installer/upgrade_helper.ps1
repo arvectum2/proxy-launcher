@@ -6,6 +6,7 @@ param(
   [string]$WinDivertPayloadRoot,
   [string]$RepairInstallerSource,
   [switch]$KeepRepairInstaller,
+  [switch]$RequireSignedWinDivertHelper,
   [switch]$PreflightOnly
 )
 Set-StrictMode -Version Latest
@@ -347,6 +348,33 @@ function Get-NativeHandoverIdentity {
   } | ConvertTo-Json -Depth 5 -Compress)
 }
 
+function Assert-SignedWinDivertPayload($Manifest) {
+  $flag = $Manifest.PSObject.Properties['windivert_helper_authenticode_signed']
+  if (-not $RequireSignedWinDivertHelper -and -not ($flag -and $flag.Value -eq $true)) { return }
+  if (-not $flag -or $flag.Value -ne $true -or
+      [string]$Manifest.windivert_helper_signer_thumbprint -cnotmatch '^[A-F0-9]{40}$') {
+    throw 'Signed WinDivert maintenance policy missing or malformed'
+  }
+  $paths = @((Join-Path $PayloadRoot 'Arvectum Proxy Launcher.exe'))
+  if (-not $PreflightOnly) {
+    if (-not $WinDivertPayloadRoot) { throw 'Signed WinDivert payload missing' }
+    $helper = Join-Path $PayloadRoot 'windivert_service_helper.ps1'
+    $service = Join-Path $WinDivertPayloadRoot 'ArvectumProxyWinDivertRoutingService.exe'
+    if ((Get-Sha256 $helper) -ine $Manifest.windivert_service_helper_sha256 -or
+        (Get-Sha256 $service) -ine $Manifest.windivert_service_sha256) {
+      throw 'Signed native payload hash mismatch'
+    }
+    $paths += @($helper,$service)
+  }
+  foreach ($path in $paths) {
+    $signature = Get-AuthenticodeSignature -LiteralPath $path
+    if ($signature.Status.ToString() -cne 'Valid' -or -not $signature.SignerCertificate -or
+        $signature.SignerCertificate.Thumbprint -ine $Manifest.windivert_helper_signer_thumbprint) {
+      throw 'Signed WinDivert payload publisher verification failed'
+    }
+  }
+}
+
 function Invoke-WinDivertHandover($Manifest) {
   if (-not $WinDivertPayloadRoot) { return }
   $helper = Join-Path $PayloadRoot 'windivert_service_helper.ps1'
@@ -371,9 +399,14 @@ function Invoke-WinDivertHandover($Manifest) {
   $commit = [string]$Manifest.source_commit
   if ($commit -cnotmatch '^[0-9a-f]{40}$') { throw 'invalid WinDivert source commit' }
   $powershell = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
-  $arguments = '-NoProfile -ExecutionPolicy Bypass "' + $helper +
+  Assert-SignedWinDivertPayload $Manifest
+  $flag = $Manifest.PSObject.Properties['windivert_helper_authenticode_signed']
+  $signed = $RequireSignedWinDivertHelper -or ($flag -and $flag.Value -eq $true)
+  $policy = if ($signed) { 'AllSigned' } else { 'Bypass' }
+  $arguments = '-NoProfile -ExecutionPolicy ' + $policy + ' "' + $helper +
     '" -Action Install -SourceDirectory "' + $WinDivertPayloadRoot +
     '" -SourceCommit "' + $commit + '"'
+  if ($signed) { $arguments += ' -RequireSignedPayload' }
   Write-InstallLog 'native handover requested before application replacement'
   $child = Start-Process -FilePath $powershell -ArgumentList $arguments -Wait -PassThru
   if ($child.ExitCode -ne 0) {
@@ -483,6 +516,7 @@ try {
   # Preflight is intentionally observational. No --stop, process kill, Run-value
   # deletion, PID cleanup or installation-root mutation may occur before this exit.
   Assert-PreflightRecoverySafe $previousExe
+  Assert-SignedWinDivertPayload $manifest
   $nativeProperty = $manifest.PSObject.Properties['windivert_stack_enabled']
   if ($WinDivertPayloadRoot -or ($nativeProperty -and [bool]$nativeProperty.Value)) {
     Assert-NativeInstallAdmission

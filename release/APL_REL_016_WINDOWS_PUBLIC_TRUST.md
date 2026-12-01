@@ -141,6 +141,20 @@ driver and DLL bytes unchanged. Verify the signed native hash in the
 portable, installer staging and exact installed candidate. The CI-only
 ephemeral certificate is not production provenance.
 
+The canonical signed installer also requires the signed
+windivert_service_helper.ps1 via -SignedWinDivertHelper <path> in
+tools/build_windows_installer.ps1. Sign a copy of the canonical helper,
+not the tracked source. The builder compares normalized source text,
+requires valid signatures and the same certificate for application,
+native service and helper, and hashes exact signed helper bytes before
+compilation. Signed native invocation requests AllSigned and rechecks
+publisher identity, including the staged image and rollback predecessor.
+Certificate rotation requires a separately governed transition.
+Execution policy and same-signer checks alone are not a privilege
+boundary, protected bootstrap, or proof of RFC 3161 timestamping.
+Ephemeral CI signing/status smoke is not production signing. Record
+independent governed signing and timestamp evidence before release.
+
 Never calculate final hashes before the last embedded-signature byte change. Never sign the application after it has already been zipped without rebuilding the ZIP. Never run the Russian detached-signature ceremony over a set that will later be mutated by Authenticode.
 
 Canonical helpers:
