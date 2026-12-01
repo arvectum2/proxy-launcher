@@ -16,6 +16,16 @@ class WindowsMaintenanceFlowTests(unittest.TestCase):
                         step.index("RunInstalledWinDivertUninstallHelper(ErrorText)"))
         self.assertIn("exit;", step[:step.index("RunInstalledWinDivertUninstallHelper(ErrorText)")])
 
+    def test_ordinary_recovery_preserves_routing_policy_and_native_fence(self):
+        helper = self.read("installer/upgrade_helper.ps1")
+        policy = helper[helper.index("function Test-OrdinaryProxyRecovery"):helper.index("function Get-NativeHandoverIdentity")]
+        self.assertIn("app_exclusions.json", policy)
+        self.assertIn("windows_windivert_routing_ownership.json", policy)
+        self.assertNotIn("Remove-Item", policy)
+        self.assertIn("$nativeAfter -ceq 'absent'", helper)
+        self.assertIn("$ordinaryRecoveryBefore -and (Test-OrdinaryProxyRecovery)", helper)
+        self.assertIn("$rollbackVerified -and $nativeUnchanged -and ($previousRestartVerified", helper)
+
     def test_repair_is_cached_and_removed_with_the_install(self):
         iss = self.read("installer/ArvectumProxyLauncher.iss")
         self.assertIn('RepairExeName "Arvectum Proxy Launcher Repair.exe"', iss)

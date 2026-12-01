@@ -40,7 +40,7 @@ class LegacyEvidenceTests(unittest.TestCase):
 
     def test_archive_and_installed_identity(self):
         with tempfile.TemporaryDirectory() as td:
-            path,files=self.fixture(Path(td))
+            path,files=self.fixture(Path(td).resolve())
             identity=e.archive_identity(path,e.sha(path),COMMIT)
             self.assertTrue(e.compare_installed(identity,*files)["matches"])
             files[1].write_bytes(b"changed")
@@ -48,7 +48,7 @@ class LegacyEvidenceTests(unittest.TestCase):
 
     def test_independent_digest_and_commit(self):
         with tempfile.TemporaryDirectory() as td:
-            path,_=self.fixture(Path(td))
+            path,_=self.fixture(Path(td).resolve())
             for sha,commit in (("0"*64,COMMIT),(e.sha(path),"b"*40)):
                 with self.assertRaises(ValueError):
                     e.archive_identity(path,sha,commit)
@@ -59,13 +59,13 @@ class LegacyEvidenceTests(unittest.TestCase):
                        lambda a,n:n["service"].update(filename="foreign.exe"),
                        lambda a,n:a.update(windivert_stack_enabled=False)):
             with tempfile.TemporaryDirectory() as td:
-                path,_=self.fixture(Path(td),change)
+                path,_=self.fixture(Path(td).resolve(),change)
                 with self.assertRaises(ValueError):
                     e.archive_identity(path,e.sha(path),COMMIT)
 
     def test_ambiguous_and_unsafe_archive_paths(self):
         for extra in ("../foreign","C:/foreign",e.APP_MANIFEST.upper()):
             with tempfile.TemporaryDirectory() as td:
-                path,_=self.fixture(Path(td),extra=extra)
+                path,_=self.fixture(Path(td).resolve(),extra=extra)
                 with self.assertRaises(ValueError):
                     e.archive_identity(path,e.sha(path),COMMIT)

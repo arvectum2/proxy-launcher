@@ -258,6 +258,21 @@ function Assert-NativeInstallLayoutEvidence([string]$Legacy,[string]$Protected,$
   }
 }
 
+function Test-OrdinaryProxyRecovery {
+  # Recovery without the per-app backend is allowed only if no application
+  # routing policy or unresolved ownership exists. Do not remove either.
+  $root = Get-Item -LiteralPath $StateRoot -Force -ErrorAction Stop
+  if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+    return $false
+  }
+  $names = @('app_exclusions.json','windows_windivert_routing_ownership.json')
+  # Enumerate entries, including broken links; absence of a link target is
+  # not evidence that the user's routing policy is absent.
+  $present = @(Get-ChildItem -LiteralPath $StateRoot -Force -ErrorAction Stop |
+    Where-Object { $_.Name -in $names })
+  return ($present.Count -eq 0)
+}
+
 function Get-NativeHandoverIdentity {
   # Observational comparison only. This is not an authority to perform
   # elevated rollback or to trust a user-writable service image.
@@ -277,7 +292,11 @@ function Get-NativeHandoverIdentity {
   $svc = Get-CimInstance Win32_Service -Filter "Name='ArvectumProxyWinDivertRouting'" -ErrorAction Stop
   $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='WinDivert'" -ErrorAction Stop
   if ($null -eq $svc -and -not (Test-Path -LiteralPath $stack) -and -not (Test-Path -LiteralPath $marker)) {
-    if ($null -ne $driver) { throw 'unowned native driver prevents handover identity verification' }
+    if ($null -ne $driver -or
+        (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\WinDivert' -ErrorAction Stop) -or
+        (Test-Path -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\ArvectumProxyWinDivertRouting' -ErrorAction Stop)) {
+      throw 'unowned native driver or service registration prevents handover identity verification'
+    }
     return 'absent'
   }
   if ($null -eq $svc -or -not (Test-Path -LiteralPath $stack -PathType Container) -or
@@ -488,6 +507,7 @@ try {
   $previousStopped = $false
   $intentCreated = $false
   $nativeAttempted = $false
+  $ordinaryRecoveryBefore = $false
   $nativeBefore = $null
   $nativeAccepted = $false
   $rollbackVerified = $false
@@ -569,6 +589,8 @@ try {
         throw 'installer handover intent readback mismatch'
       }
     }
+    # Capture the original routing intent before stopping or changing anything.
+    if ($WinDivertPayloadRoot) { $ordinaryRecoveryBefore = Test-OrdinaryProxyRecovery }
     Invoke-PreviousRollback $previousExe
     $previousStopped = $true
     Remove-StaleRecoveryRun $previousExe
@@ -675,25 +697,37 @@ try {
     }
 
     $nativeUnchanged = -not $nativeAttempted
+    $ordinaryRecovery = $false
     if ($nativeAttempted) {
       try {
-        $nativeUnchanged = ($nativeBefore -ceq (Get-NativeHandoverIdentity))
+        $nativeAfter = Get-NativeHandoverIdentity
+        $nativeUnchanged = ($nativeBefore -ceq $nativeAfter)
+        # If the native stack is demonstrably absent, ordinary proxy can be
+        # restored without starting any native binary. Unknown or mixed state
+        # is NOT absence. Keep the maintenance fence and report install failure.
+        $ordinaryRecovery = (-not $nativeUnchanged -and $nativeAfter -ceq 'absent' -and
+          $ordinaryRecoveryBefore -and (Test-OrdinaryProxyRecovery))
       } catch {
         Write-InstallLog "native rollback identity unavailable: $($_.Exception.Message)"
       }
-      if (-not $nativeUnchanged) {
+      if ($ordinaryRecovery) {
+        Write-InstallLog 'native stack absent; ordinary proxy recovery admitted without application exclusions'
+      } elseif (-not $nativeUnchanged) {
         Write-InstallLog 'CRITICAL: native rollback not verified; automatic predecessor restart blocked'
       } else {
         Write-InstallLog 'native predecessor identity unchanged after failed handover'
       }
     }
     $previousRestartVerified = -not $previousRuntimeActive
-    if ($previousStopped -and $rollbackVerified -and $nativeUnchanged -and $previousRuntimeActive -and $previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
+    if ($previousStopped -and $rollbackVerified -and ($nativeUnchanged -or $ordinaryRecovery) -and $previousRuntimeActive -and $previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
       try {
         if (-not $previousExeHash -or (Get-Sha256 $previousExe) -ine $previousExeHash) {
           throw 'previous executable rollback hash mismatch'
         }
         Assert-RecoverySafe $previousExe
+        if ($ordinaryRecovery -and ((Get-NativeHandoverIdentity) -cne 'absent' -or -not (Test-OrdinaryProxyRecovery))) {
+          throw 'ordinary proxy recovery admission changed before restart'
+        }
         Start-RuntimeAndVerify $previousExe 'previous-version recovery'
         $previousRestartVerified = $true
         Write-InstallLog 'previous runtime restored after failed handover'

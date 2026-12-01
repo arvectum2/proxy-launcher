@@ -2,3 +2,6 @@
 # Exact fingerprint allowlist only. Do not add path-wide or rule-wide exclusions.
 fe61e0707505b1a9022cb606ac1f9285f781bfaf:tests/test_secret_redaction.py:jwt:49
 fe61e0707505b1a9022cb606ac1f9285f781bfaf:tests/test_secret_redaction.py:private-key:60
+
+# Verified public Git commit identity in CI evidence, not a credential.
+f1f740ce1bb8dab15bc5841b0cf6b67232ef9407:docs/evidence/APL_WINDOWS_0217_LEGACY_PREDECESSOR_PROVENANCE_20261201.md:generic-api-key:3

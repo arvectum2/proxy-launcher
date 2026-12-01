@@ -18,6 +18,7 @@ function Assert-NativeInstallAdmission {
 function Get-NativeHandoverIdentity {
   if ($script:nativeAttempted) {
     if ($env:APL_TEST_MODE -eq 'native-unknown') { throw 'fixture native identity unavailable' }
+    if ($env:APL_TEST_MODE -like 'native-removed*') { return 'absent' }
     if ($env:APL_TEST_MODE -in @('restart-fails','native-changed')) { return 'different native identity' }
   }
   return 'original native identity'
@@ -30,6 +31,9 @@ function Invoke-PreviousRollback([string]$ExistingExe) {
   Write-InstallLog 'FIXTURE previous rollback'
   if ($env:APL_TEST_MODE -eq 'stop-fails') { throw 'synthetic previous rollback failure' }
   $script:stopped = $true
+  if ($env:APL_TEST_MODE -eq 'native-removed-new-journal') {
+    Set-Content -LiteralPath (Join-Path $StateRoot 'windows_windivert_routing_ownership.json') -Value '{}'
+  }
 }
 function Remove-StaleRecoveryRun([string]$ExpectedExe) {}
 function Clear-StaleMaintenanceState([string]$ExpectedExe) {}
@@ -49,7 +53,7 @@ function Start-Process([string]$FilePath, [string]$ArgumentList, [switch]$Wait, 
   if ($env:APL_TEST_PREVIOUS_SHA -and (Get-Sha256 $old) -ine $env:APL_TEST_PREVIOUS_SHA) { throw 'application replaced before native consent' }
   $script:nativeAttempted = $true
   Write-InstallLog 'FIXTURE native invocation'
-  return [pscustomobject]@{ExitCode = $(if ($env:APL_TEST_MODE -in @('native-fails','native-changed','native-unknown')) { 1 } else { 0 })}
+  return [pscustomobject]@{ExitCode = $(if ($env:APL_TEST_MODE -in @('native-fails','native-changed','native-unknown') -or $env:APL_TEST_MODE -like 'native-removed*') { 1 } else { 0 })}
 }
 """
 
@@ -71,6 +75,9 @@ class WindowsUpgradeTransactionTests(unittest.TestCase):
                 exe.write_bytes(old)
                 mf.write_bytes(old_mf)
                 repair.write_bytes(b"old repair")
+            if mode == "native-removed-exclusions":
+                (local/"Arvectum/ProxyLauncher").mkdir(parents=True)
+                (local/"Arvectum/ProxyLauncher/app_exclusions.json").write_text("{}")
             source = HELPER.read_text(encoding="utf-8-sig")
             anchor = "try {\n  Write-InstallLog '=== INSTALL SESSION START'"
             self.assertEqual(source.count(anchor), 1)
@@ -207,6 +214,19 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
                 self.assertTrue(intent.exists(),log)
                 self.assertIn("native rollback not verified",log)
                 self.assertNotIn("FIXTURE restart previous-version recovery",log)
+            if mode.startswith("native-removed"):
+                self.assertTrue(intent.exists(),log)
+                self.assertTrue((intent.parent/"installer-handover-backup").exists(),log)
+                if mode == "native-removed":
+                    self.assertIn("ordinary proxy recovery admitted",log)
+                    self.assertIn("FIXTURE restart previous-version recovery",log)
+                else:
+                    self.assertNotIn("FIXTURE restart previous-version recovery",log)
+                    self.assertIn("native rollback not verified",log)
+                if mode == "native-removed-exclusions":
+                    self.assertEqual((intent.parent/"app_exclusions.json").read_text(),"{}")
+                if mode == "native-removed-new-journal":
+                    self.assertTrue((intent.parent/"windows_windivert_routing_ownership.json").exists())
             if good:
                 self.assertFalse(intent.exists(),log)
                 self.assertFalse((intent.parent/"installer-handover-backup").exists(),log)
@@ -231,6 +251,10 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
     def test_restart_failure_identical_native(self): self.run_case("restart-fails-same",active=True)
     def test_native_failure_changed_identity(self): self.run_case("native-changed",active=True)
     def test_native_failure_unknown_identity(self): self.run_case("native-unknown",active=True)
+
+    def test_native_absence_allows_ordinary_proxy_recovery(self): self.run_case("native-removed",active=True)
+    def test_native_absence_does_not_discard_exclusions(self): self.run_case("native-removed-exclusions",active=True)
+    def test_native_absence_does_not_discard_new_journal(self): self.run_case("native-removed-new-journal",active=True)
 
     def test_unverified_target_stop_preserves_candidate(self): self.run_case("target-stop-fails",active=True)
 
