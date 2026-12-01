@@ -1,4 +1,6 @@
 import json
+import os
+import subprocess
 import unittest
 from pathlib import Path
 
@@ -146,6 +148,22 @@ class WindowsPublicTrustTests(unittest.TestCase):
         self.assertIn("APL-REL-016", script)
         self.assertIn("'/fd', 'SHA256'", script)
         self.assertIn("'/tr', $TimestampUrl, '/td', 'SHA256'", script)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell 5.1 parser")
+    def test_public_trust_gate_parses_on_windows_powershell(self):
+        path = ROOT / "tools/windows_public_trust_gate.ps1"
+        self.assertTrue(path.read_bytes().startswith(b"\xef\xbb\xbf"))
+        ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = (
+            "$t=$null;$e=$null;"
+            "[System.Management.Automation.Language.Parser]::ParseFile("
+            "$env:APL_GATE_FIXTURE,[ref]$t,[ref]$e)|Out-Null;"
+            "if($e.Count){$e;exit 1}"
+        )
+        result = subprocess.run([str(ps),"-NoProfile","-Command",command],
+                                env=dict(os.environ,APL_GATE_FIXTURE=str(path)),
+                                capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
 
     def test_forbidden_shortcuts_are_explicit(self):
         contract = json.loads(self.read("release/APL_REL_016_WINDOWS_PUBLIC_TRUST_CONTRACT.json"))

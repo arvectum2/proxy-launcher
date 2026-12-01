@@ -1270,6 +1270,17 @@ class Launcher:
     def _build_classic_main(self):
         self._build_adaptive_desktop_main(native_macos=False)
 
+    @staticmethod
+    def _fit_desktop_wrap(label):
+        """Fit wrapped labels to the actual stretched grid cell."""
+        def resize(event):
+            if event.width <= 4:
+                return
+            width = min(650, event.width - 4)
+            if int(str(label.cget("wraplength"))) != width:
+                label.configure(wraplength=width)
+        label.bind("<Configure>", resize, add="+")
+
     def _build_adaptive_desktop_main(self, native_macos=False):
         """Shared adaptive information architecture with platform-native styling."""
         self.root.resizable(True, True)
@@ -1351,10 +1362,11 @@ class Launcher:
         )
         self.profile_summary.grid(row=1, column=0, sticky="w", pady=(18, 0))
         self.status_hint = ttk.Label(
-            home, text="", justify="left", anchor="w", wraplength=650,
+            home, text="", justify="left", anchor="w", wraplength=600,
             style="MacSecondary.TLabel" if native_macos else "TLabel",
         )
         self.status_hint.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self._fit_desktop_wrap(self.status_hint)
         self.btn_primary = ttk.Button(
             home,
             text=tr("Подключиться"),
@@ -1377,12 +1389,14 @@ class Launcher:
             profiles, text=tr("Профили прокси"),
             style="MacSection.TLabel" if native_macos else "TLabel",
         ).grid(row=0, column=0, sticky="w")
-        ttk.Label(
+        profile_help = ttk.Label(
             profiles,
             text=tr("Управляйте прокси и их приоритетом. На Главной остаётся только текущий контекст подключения."),
-            justify="left", wraplength=650,
+            justify="left", wraplength=600,
             style="MacSecondary.TLabel" if native_macos else "TLabel",
-        ).grid(row=1, column=0, sticky="ew", pady=(7, 14))
+        )
+        profile_help.grid(row=1, column=0, sticky="ew", pady=(7, 14))
+        self._fit_desktop_wrap(profile_help)
         ttk.Button(
             profiles, text=tr("Профили прокси…"),
             style="MacPrimary.TButton" if native_macos else "Mint.TButton",
@@ -1472,12 +1486,14 @@ class Launcher:
         self.autostart_check.grid(row=6, column=0, sticky="w", pady=(18, 0))
         if portable_fallback:
             self.autostart_check.state(["disabled"])
-        ttk.Label(
+        maintenance_help = ttk.Label(
             settings,
             text=tr("Сервисные действия вынесены с Главной, чтобы ежедневное подключение оставалось простым."),
-            justify="left", wraplength=650,
+            justify="left", wraplength=600,
             style="MacFooter.TLabel" if native_macos else "TLabel",
-        ).grid(row=7, column=0, sticky="w", pady=(9, 0))
+        )
+        maintenance_help.grid(row=7, column=0, sticky="ew", pady=(9, 0))
+        self._fit_desktop_wrap(maintenance_help)
         footer_text = (
             "Arvectum · %s · arvectum.com" % APP_VERSION
             if native_macos

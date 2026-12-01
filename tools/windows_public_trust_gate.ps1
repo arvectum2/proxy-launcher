@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     APL-REL-016 physical/public Windows trust evidence collector and fail-closed gate.
 .DESCRIPTION

@@ -155,7 +155,7 @@ class Lab:
                 raise Rejected("invalid recorded transition")
         return tx
 
-    def _record(self,event,tick,observed=None):
+    def _record(self,event,tick,observed=None,*,process_evidence=None):
         current = self.state()
         nxt = current.advance(event,current.authority,tick,observed=observed,evidence_verified=True)
         if nxt.phase != PHASES[event]:
@@ -164,6 +164,9 @@ class Lab:
             seq = db.execute("SELECT MAX(seq)+1 FROM events").fetchone()[0]
             db.execute("INSERT INTO events VALUES (?,?,?,?,?)",
                        (seq,event,tick,current.authority.session,observation_json(observed)))
+            if process_evidence is not None:
+                db.execute("INSERT INTO process_observations VALUES (?,?)",
+                           (event,json.dumps(process_evidence,sort_keys=True)))
         return nxt
 
     def _backup(self):
