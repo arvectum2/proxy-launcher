@@ -40,7 +40,7 @@ function Start-Process([string]$FilePath, [string]$ArgumentList, [switch]$Wait, 
 
 @unittest.skipUnless(os.name == "nt", "Windows PowerShell transaction fixture")
 class WindowsUpgradeTransactionTests(unittest.TestCase):
-    def run_case(self, mode, existing=True, active=False, corrupt=False, cached=False):
+    def run_case(self, mode, existing=True, active=False, corrupt=False, cached=False, stale=False):
         with tempfile.TemporaryDirectory(prefix="apl-upgrade-transaction-") as td:
             root = Path(td)
             payload, target, local = (root / x for x in ("payload", "install", "local"))
@@ -60,7 +60,32 @@ class WindowsUpgradeTransactionTests(unittest.TestCase):
             anchor = "try {\n  Write-InstallLog '=== INSTALL SESSION START'"
             self.assertEqual(source.count(anchor), 1)
             helper = payload / "upgrade_helper.ps1"
-            helper.write_text(source.replace(anchor, MOCKS+"\n"+anchor), encoding="utf-8-sig")
+            mocks = MOCKS
+            if stale:
+                self.assertTrue(cached and existing and not active)
+                (local/"Arvectum/ProxyLauncher").mkdir(parents=True)
+                (local/"Arvectum/ProxyLauncher/proxy_core.pid").write_text("2147483646")
+                for suffix in (".old",".new"):
+                    Path(str(exe)+suffix).write_bytes(b"stale")
+                import re
+                for name in ("Get-RunValue","Invoke-PreviousRollback","Remove-StaleRecoveryRun","Clear-StaleMaintenanceState"):
+                    mocks,n=re.subn(r"(?m)^function "+name+r"\([^)]*\) \{.*?^\}|\A(?!)","",mocks,flags=re.S) if name=="Invoke-PreviousRollback" else re.subn(r"(?m)^function "+name+r"\([^)]*\) \{[^\n]*\}\n","",mocks)
+                    self.assertEqual(n,1,name)
+                mocks += r"""
+$script:recoveryValue = '"' + (Join-Path $InstallRoot 'Arvectum Proxy Launcher.exe') + '" --start'
+function Get-RunValue([string]$Name) { return $script:recoveryValue }
+function Remove-ItemProperty([string]$Path,[string]$Name,[string]$ErrorAction) {
+    if ($Path -ne $RunPath -or $Name -ne $RecoveryRunName) { throw 'unexpected registry target' }
+    $script:recoveryValue = $null
+    Write-InstallLog 'FIXTURE stale Run removed'
+}
+function Get-CimInstance([string]$ClassName,[string]$Filter,[string]$ErrorAction) {
+    if ($Filter -ne 'ProcessId=2147483646') { throw 'unexpected CIM query' }
+    return $null
+}
+function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
+"""
+            helper.write_text(source.replace(anchor, mocks+"\n"+anchor), encoding="utf-8-sig")
             def put(path, data):
                 path.write_bytes(data)
                 return hashlib.sha256(data).hexdigest()
@@ -133,3 +158,5 @@ class WindowsUpgradeTransactionTests(unittest.TestCase):
 
     def test_cached_repair(self): self.run_case("success",cached=True)
     def test_cached_repair_rejection(self): self.run_case("native-fails",cached=True)
+
+    def test_cached_repair_with_real_stale_cleanup(self): self.run_case("success",cached=True,stale=True)

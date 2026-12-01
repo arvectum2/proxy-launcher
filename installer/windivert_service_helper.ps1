@@ -439,16 +439,13 @@ function Get-InstalledSnapshot {
     return [ordered]@{
         service_hash = $old.service_sha256
         marker_hash = Get-Sha256 $MarkerPath
+        source_commit = [string]$marker.source_commit
         dependency_hash = Get-Sha256 (Join-Path $InstallRoot "windivert-dependency.json")
         running = ($service.Status -eq "Running")
     }
 }
 
-function New-ProtectedBackup {
-    $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
-    if (-not $parent) { throw "Program Files unavailable for WinDivert backup." }
-    Assert-PlainPath $parent
-    $path = Join-Path $parent ("Arvectum-WinDivert-Rollback-" + [guid]::NewGuid().ToString("N"))
+function New-AdminDirectoryAcl {
     $acl = New-Object Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($sidText in @("S-1-5-18", "S-1-5-32-544")) {
@@ -458,9 +455,12 @@ function New-ProtectedBackup {
         $acl.AddAccessRule($rule)
     }
     $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier("S-1-5-32-544")))
-    if (Test-Path -LiteralPath $path) { throw "Backup path already exists." }
-    [IO.Directory]::CreateDirectory($path, $acl) | Out-Null
+    return $acl
+}
+
+function Assert-AdminDirectory([string]$path) {
     Assert-PlainPath $path
+    if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Native maintenance directory absent." }
     $actual = Get-Acl -LiteralPath $path
     if (-not $actual.AreAccessRulesProtected -or
         $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne "S-1-5-32-544") {
@@ -471,6 +471,73 @@ function New-ProtectedBackup {
         $_.IdentityReference.Value -notin @("S-1-5-18","S-1-5-32-544") -or
         $_.AccessControlType -ne "Allow" -or $_.FileSystemRights -ne "FullControl"
     }).Count) { throw "Native backup access rules mismatch." }
+    foreach ($rule in $rules) {
+        if ([int]$rule.InheritanceFlags -ne 3 -or
+            $rule.PropagationFlags -ne "None" -or $rule.IsInherited) {
+            throw "Native maintenance directory inheritance mismatch."
+        }
+    }
+}
+
+function Get-MaintenanceRoot {
+    $parent = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+    if (-not $parent) { throw "Program Files unavailable for native maintenance." }
+    Assert-PlainPath $parent
+    $path = Join-Path $parent "Arvectum-WinDivert-Maintenance"
+    if (-not (Test-Path -LiteralPath $path)) {
+        [IO.Directory]::CreateDirectory($path, (New-AdminDirectoryAcl)) | Out-Null
+    }
+    Assert-AdminDirectory $path
+    return $path
+}
+
+function Enter-NativeLifecycle {
+    $root = Get-MaintenanceRoot
+    $path = Join-Path $root "lifecycle.lock"
+    Assert-PlainPath $path
+    # Hold one exclusive handle across Install or Uninstall. A stale file
+    # after process death is harmless; never remove another process's lock.
+    return [IO.File]::Open($path, [IO.FileMode]::OpenOrCreate,
+        [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
+
+function Assert-NoPendingNativeRollback {
+    $root = Get-MaintenanceRoot
+    $pending = @(Get-ChildItem -LiteralPath $root -Force -Filter "rollback-*")
+    if ($pending.Count) {
+        throw "Unresolved native maintenance backup exists; explicit Administrator recovery required."
+    }
+}
+
+function Write-NativeRecoveryReceipt($Backup, $Previous, $Verified, $Build) {
+    Assert-PlainPath $Backup
+    $receipt = [ordered]@{
+        schema = "arvectum.proxy.native-recovery-intent.v1"
+        phase = "before_mutation"
+        created_at_utc = [DateTime]::UtcNow.ToString("o")
+        source_commit = $SourceCommit
+        incoming_service_sha256 = $Verified.service_sha256
+        incoming_dependency_sha256 = $Build.dependency_manifest_sha256
+        previous = $Previous
+    }
+    $path = Join-Path $Backup "transaction.json"
+    $bytes = [Text.Encoding]::UTF8.GetBytes(($receipt | ConvertTo-Json -Depth 6))
+    $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew,
+        [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+        $file.Write($bytes, 0, $bytes.Length)
+        $file.Flush($true)
+    } finally { $file.Dispose() }
+    if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($path)) -cne
+        [Convert]::ToBase64String($bytes)) { throw "Native recovery intent readback mismatch." }
+}
+
+function New-ProtectedBackup {
+    $parent = Get-MaintenanceRoot
+    $path = Join-Path $parent ("rollback-" + [guid]::NewGuid().ToString("N"))
+    if (Test-Path -LiteralPath $path) { throw "Backup path already exists." }
+    [IO.Directory]::CreateDirectory($path, (New-AdminDirectoryAcl)) | Out-Null
+    Assert-AdminDirectory $path
     return $path
 }
 
@@ -518,19 +585,46 @@ function Install-Stack {
     }
     Assert-NoForeignWinDivertDriverService
     $previous = Get-InstalledSnapshot
+    if ($null -ne $previous -and $previous.running -and
+        $previous.source_commit -ceq $SourceCommit -and
+        $previous.service_hash -ieq $verified.service_sha256 -and
+        $previous.dependency_hash -ieq $build.dependency_manifest_sha256) {
+        Write-Diagnostic "exact native stack already running; no mutation"
+        Write-Output ("ARVECTUM_WINDIVERT_STACK_INSTALLED service={0} version={1}" -f $ServiceName, $Version)
+        return
+    }
     $servicePath = Join-Path $InstallRoot $ServiceFile
     $backup = $null
+    $incoming = $null
     $mutationStarted = $false
     $freshRootCreated = $false
     $freshServiceCreated = $false
     $success = $false
     $rollbackVerified = $false
     try {
+        # Snapshot the approved bundle into administrator-only storage.
+        # The original user-writable source is never used for live copies.
+        $backup = New-ProtectedBackup
+        $incoming = Join-Path $backup "incoming"
+        New-Item -ItemType Directory -Path $incoming | Out-Null
+        foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
+            $file = Join-Path $verified.source $name
+            Assert-PlainPath $file
+            Copy-Item -LiteralPath $file -Destination (Join-Path $incoming $name)
+        }
+        $staged = Verify-Source -Directory $incoming
+        if ($staged.service_sha256 -ine $verified.service_sha256 -or
+            $staged.dll_sha256 -ine $verified.dll_sha256 -or
+            $staged.driver_sha256 -ine $verified.driver_sha256 -or
+            $staged.license_sha256 -ine $verified.license_sha256 -or
+            $staged.driver_signer_thumbprint -ine $verified.driver_signer_thumbprint -or
+            (Get-Sha256 (Join-Path $incoming "windivert-dependency.json")) -ine $build.dependency_manifest_sha256) {
+            throw "Protected incoming native snapshot mismatch."
+        }
         if ($null -ne $previous) {
-            if ((Get-Sha256 (Join-Path $verified.source "windivert-dependency.json")) -ine $previous.dependency_hash) {
+            if ((Get-Sha256 (Join-Path $incoming "windivert-dependency.json")) -ine $previous.dependency_hash) {
                 throw "Dependency manifest changed; in-place native upgrade refused."
             }
-            $backup = New-ProtectedBackup
             Copy-Item -LiteralPath $servicePath -Destination (Join-Path $backup $ServiceFile)
             Copy-Item -LiteralPath $MarkerPath -Destination (Join-Path $backup "windivert-stack.json")
             Assert-Sha256 (Join-Path $backup $ServiceFile) $previous.service_hash | Out-Null
@@ -541,15 +635,17 @@ function Install-Stack {
             if ($null -eq $current -or $current.service_hash -ine $previous.service_hash -or
                 $current.marker_hash -ine $previous.marker_hash -or
                 $current.running -ne $previous.running) { throw "Previous native state changed before mutation." }
+            Write-NativeRecoveryReceipt $backup $previous $staged $build
             $mutationStarted = $true
             Stop-StackService
-            Copy-Item -LiteralPath (Join-Path $verified.source $ServiceFile) -Destination $servicePath -Force
+            Copy-Item -LiteralPath (Join-Path $incoming $ServiceFile) -Destination $servicePath -Force
         } else {
+            Write-NativeRecoveryReceipt $backup $null $staged $build
             $mutationStarted = $true
             New-Item -ItemType Directory -Path $InstallRoot | Out-Null
             $freshRootCreated = $true
             foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
-                Copy-Item -LiteralPath (Join-Path $verified.source $name) -Destination (Join-Path $InstallRoot $name)
+                Copy-Item -LiteralPath (Join-Path $incoming $name) -Destination (Join-Path $InstallRoot $name)
             }
             New-StackService
             $freshServiceCreated = $true
@@ -604,7 +700,17 @@ function Install-Stack {
     } finally {
         if ($backup -and ($success -or $rollbackVerified -or -not $mutationStarted)) {
             Assert-PlainPath $backup
-            foreach ($name in @($ServiceFile, "windivert-stack.json", "previous.json")) {
+            if ($incoming -and (Test-Path -LiteralPath $incoming -PathType Container)) {
+                Assert-PlainPath $incoming
+                foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
+                    $file = Join-Path $incoming $name
+                    if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+                }
+                if (@(Get-ChildItem -LiteralPath $incoming -Force).Count -eq 0) {
+                    Remove-Item -LiteralPath $incoming -Force -ErrorAction SilentlyContinue
+                }
+            }
+            foreach ($name in @($ServiceFile, "windivert-stack.json", "previous.json", "transaction.json")) {
                 $file = Join-Path $backup $name
                 if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
             }
@@ -618,10 +724,27 @@ function Install-Stack {
 
 function Uninstall-Stack {
     Assert-Elevated
+    Assert-NoForeignWinDivertDriverService
+    $previous = Get-InstalledSnapshot
+    if ($null -eq $previous) {
+        Write-Output "ARVECTUM_WINDIVERT_STACK_UNINSTALLED"
+        return
+    }
     Remove-OwnedService
     Remove-OwnedWinDivertDriverService
-    Remove-Item -LiteralPath $InstallRoot -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $MarkerPath -Force -ErrorAction SilentlyContinue
+    Assert-PlainPath $InstallRoot
+    Assert-PlainPath $MarkerPath
+    foreach ($name in @($ServiceFile, "WinDivert.dll", "WinDivert64.sys", "WinDivert-LICENSE", "windivert-dependency.json")) {
+        $file = Join-Path $InstallRoot $name
+        Assert-PlainPath $file
+        Remove-Item -LiteralPath $file -Force
+    }
+    if (@(Get-ChildItem -LiteralPath $InstallRoot -Force).Count) {
+        throw "Unexpected files appeared during native uninstall."
+    }
+    Remove-Item -LiteralPath $InstallRoot -Force
+    Remove-Item -LiteralPath $MarkerPath -Force
+    if ($null -ne (Get-InstalledSnapshot)) { throw "Native uninstall readback not empty." }
     Write-Output "ARVECTUM_WINDIVERT_STACK_UNINSTALLED"
 }
 
@@ -645,12 +768,21 @@ try {
     }
 
     Write-Diagnostic "lifecycle start"
-    switch ($Action) {
-        "Install" { Install-Stack }
-        "Uninstall" { Uninstall-Stack }
-        "Status" { Show-Status }
+    $lifecycleLock = $null
+    try {
+        if ($Action -in @("Install", "Uninstall")) {
+            $lifecycleLock = Enter-NativeLifecycle
+            Assert-NoPendingNativeRollback
+        }
+        switch ($Action) {
+            "Install" { Install-Stack }
+            "Uninstall" { Uninstall-Stack }
+            "Status" { Show-Status }
+        }
+        Write-Diagnostic "lifecycle PASS"
+    } finally {
+        if ($null -ne $lifecycleLock) { $lifecycleLock.Dispose() }
     }
-    Write-Diagnostic "lifecycle PASS"
 }
 catch {
     Write-Diagnostic ("lifecycle FAIL error={0}" -f $_.Exception.Message)
