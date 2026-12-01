@@ -32,10 +32,13 @@ function Remove-StaleRecoveryRun([string]$ExpectedExe) {}
 function Clear-StaleMaintenanceState([string]$ExpectedExe) {}
 function Start-RuntimeAndVerify([string]$Exe, [string]$Label) {
   Write-InstallLog "FIXTURE restart $Label"
-  if ($Label -eq 'new-version' -and $env:APL_TEST_MODE -in @('restart-fails','restart-fails-same')) { throw 'synthetic restart failure' }
+  if ($Label -eq 'new-version' -and $env:APL_TEST_MODE -in @('restart-fails','restart-fails-same','target-stop-fails')) { throw 'synthetic restart failure' }
   if ($Label -eq 'previous-version recovery' -and (Get-Sha256 $Exe) -ine $env:APL_TEST_PREVIOUS_SHA) { throw 'fixture old EXE not restored' }
 }
-function Stop-TargetRuntimeBestEffort([string]$Exe) { Write-InstallLog 'FIXTURE stop incoming' }
+function Stop-TargetRuntimeBestEffort([string]$Exe) {
+  Write-InstallLog 'FIXTURE stop incoming'
+  if ($env:APL_TEST_MODE -eq 'target-stop-fails') { throw 'injected stop failure' }
+}
 function Start-Process([string]$FilePath, [string]$ArgumentList, [switch]$Wait, [switch]$PassThru) {
   if ($FilePath -notlike '*\powershell.exe' -or $ArgumentList -notlike '* -Action Install -SourceDirectory *' -or
       -not $Wait -or -not $PassThru -or -not $script:stopped) { throw 'unexpected native invocation' }
@@ -131,6 +134,21 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
             log = (local/"Arvectum/ProxyLauncher/install.log").read_text(encoding="utf-8-sig")
             good = mode == "success" and not corrupt
             self.assertEqual(run.returncode, 0 if good else 1, log)
+            intent = local/"Arvectum/ProxyLauncher/installer-handover-pending.json"
+            if mode == "target-stop-fails":
+                self.assertTrue(intent.exists(),log)
+                self.assertEqual(exe.read_bytes(), new, log)
+                self.assertEqual(Path(str(exe)+".old").read_bytes(),old,log)
+                self.assertEqual(mf.read_bytes(),incoming,log)
+                self.assertIn("candidate EXE and recovery evidence retained",log)
+                self.assertNotIn("FIXTURE restart previous-version recovery",log)
+                retry = subprocess.run([str(ps),"-NoProfile","-File",str(helper),
+                    "-PayloadRoot",str(payload),"-InstallRoot",str(target),"-PreflightOnly"],
+                    env=env,capture_output=True,timeout=30)
+                self.assertEqual(retry.returncode,1)
+                self.assertIn("unresolved installer handover", (local/"Arvectum/ProxyLauncher/install.log").read_text(encoding="utf-8-sig"))
+                self.assertEqual(Path(str(exe)+".old").read_bytes(),old)
+                return
             self.assertEqual(exe.exists(), existing or good, log)
             self.assertEqual(mf.exists(), existing or good, log)
             if exe.exists():
@@ -153,9 +171,11 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
             if mode in ("restart-fails","restart-fails-same"):
                 self.assertIn("FIXTURE stop incoming",log)
             if mode in ("restart-fails","native-changed","native-unknown"):
+                self.assertTrue(intent.exists(),log)
                 self.assertIn("native rollback not verified",log)
                 self.assertNotIn("FIXTURE restart previous-version recovery",log)
             if good:
+                self.assertFalse(intent.exists(),log)
                 self.assertIn("native handover accepted",log)
                 self.assertIn("transactional runtime handover committed",log)
 
@@ -175,3 +195,56 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
     def test_restart_failure_identical_native(self): self.run_case("restart-fails-same",active=True)
     def test_native_failure_changed_identity(self): self.run_case("native-changed",active=True)
     def test_native_failure_unknown_identity(self): self.run_case("native-unknown",active=True)
+
+    def test_unverified_target_stop_preserves_candidate(self): self.run_case("target-stop-fails",active=True)
+
+
+    def test_restart_accepts_verified_child_after_successful_launcher_exit(self):
+        with tempfile.TemporaryDirectory(prefix="apl-runtime-restart-") as td:
+            root=Path(td)
+            source=HELPER.read_text(encoding="utf-8-sig")
+            def section(a,b):
+                return source[source.index("function "+a):source.index("function "+b)]
+            script=root/"restart.ps1"
+            script.write_text(r"""
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$StateRoot=$env:APL_FIXTURE_ROOT
+function Write-InstallLog([string]$Message) {}
+function Start-Sleep([int]$Milliseconds) {}
+function Start-Process([string]$FilePath,[string]$ArgumentList,[string]$WorkingDirectory,[switch]$PassThru) {
+    $created=(Get-Date).ToFileTimeUtc()
+    $script:workerCreated=[long]($created-($created % 10))
+    $script:workerPath=$FilePath
+    [ordered]@{pid=1234;created=$script:workerCreated+7;exe_path=$FilePath} |
+        ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StateRoot 'proxy_core.pid')
+    foreach ($name in @('proxy_internet_backup.json','proxy_env_backup.json')) {
+        Set-Content -LiteralPath (Join-Path $StateRoot $name) -Value '{}'
+    }
+    $parent=[pscustomobject]@{HasExited=$true;ExitCode=0;Id=2222}
+    $parent | Add-Member ScriptMethod Refresh {}
+    return $parent
+}
+function Get-CimInstance([string]$ClassName,[string]$Filter,[string]$ErrorAction) {
+    if ($Filter -ne 'ProcessId=1234') { throw 'unexpected process query' }
+    return [pscustomobject]@{ExecutablePath=$script:workerPath;CreationDate=[DateTime]::FromFileTimeUtc($script:workerCreated)}
+}
+"""+section("Test-ExactPath","Get-RecoveryBackups")+
+                section("Get-RecoveryBackups","Get-OwnedProcesses")+
+                section("Get-VerifiedRuntimePid","Stop-TargetRuntimeBestEffort")+r"""
+$exe=Join-Path $StateRoot 'fixture.exe'
+Set-Content -LiteralPath $exe -Value 'never executed'
+Start-RuntimeAndVerify $exe 'fixture'
+if ((Get-VerifiedRuntimePid $exe 0) -ne 1234) { throw 'child verification failed' }
+if (Get-VerifiedRuntimePid $exe ($script:workerCreated+100)) { throw 'stale child accepted' }
+$r=Get-Content -LiteralPath (Join-Path $StateRoot 'proxy_core.pid') -Raw | ConvertFrom-Json
+$r.created=$script:workerCreated+10
+$r | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $StateRoot 'proxy_core.pid')
+if (Get-VerifiedRuntimePid $exe 0) { throw 'creation mismatch accepted' }
+Write-Output 'RESTART PASS'
+""",encoding="utf-8-sig")
+            ps=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            result=subprocess.run([str(ps),"-NoProfile","-File",str(script)],
+                env=dict(os.environ,APL_FIXTURE_ROOT=str(root)),capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn(b"RESTART PASS",result.stdout)

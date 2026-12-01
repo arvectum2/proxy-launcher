@@ -14,6 +14,7 @@ $StateRoot = Join-Path $env:LOCALAPPDATA 'Arvectum\ProxyLauncher'
 $LogPath = Join-Path $StateRoot 'install.log'
 $RunPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RecoveryRunName = 'ArvectumProxyLauncherRecovery'
+$HandoverIntentPath = Join-Path $StateRoot 'installer-handover-pending.json'
 New-Item -ItemType Directory -Force -Path $StateRoot | Out-Null
 
 function Write-InstallLog([string]$Message) {
@@ -62,7 +63,7 @@ function Get-RecoveryBackups {
 
 function Get-OwnedProcesses([string]$Exe) {
   if (-not $Exe -or -not (Test-Path -LiteralPath $Exe -PathType Leaf)) { return @() }
-  @(Get-CimInstance Win32_Process -Filter "Name='Arvectum Proxy Launcher.exe'" -ErrorAction SilentlyContinue |
+  @(Get-CimInstance Win32_Process -Filter "Name='Arvectum Proxy Launcher.exe'" -ErrorAction Stop |
     Where-Object { $_.ExecutablePath -and (Test-ExactPath $_.ExecutablePath $Exe) })
 }
 
@@ -100,6 +101,9 @@ function Remove-StaleRecoveryRun([string]$ExpectedExe) {
 }
 
 function Assert-PreflightRecoverySafe([string]$PreviousExe) {
+  if (Test-Path -LiteralPath $HandoverIntentPath) {
+    throw 'unresolved installer handover; explicit verified recovery required before maintenance'
+  }
   $backups = @(Get-RecoveryBackups)
   if ($backups.Count -ne 0 -and (-not $PreviousExe -or -not (Test-Path -LiteralPath $PreviousExe -PathType Leaf))) {
     throw 'recovery backups remain but the installed Launcher executable is missing; repair is blocked until network recovery can be proven'
@@ -311,9 +315,30 @@ function Invoke-WinDivertHandover($Manifest) {
   Write-InstallLog 'native handover accepted'
 }
 
+function Get-VerifiedRuntimePid([string]$Exe, [long]$NotBefore) {
+  $path = Join-Path $StateRoot 'proxy_core.pid'
+  if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+  try {
+    $record = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+    $workerId = [int]$record.pid
+    $created = [long]$record.created
+    if ($workerId -le 0 -or $created -lt $NotBefore -or -not (Test-ExactPath $record.exe_path $Exe)) { return $null }
+    $worker = Get-CimInstance Win32_Process -Filter "ProcessId=$workerId" -ErrorAction Stop
+    if (-not $worker -or -not (Test-ExactPath $worker.ExecutablePath $Exe)) { return $null }
+    # CIM timestamps are truncated to microseconds, FILETIME to 100ns.
+    $delta = $created - $worker.CreationDate.ToFileTimeUtc()
+    if ($delta -lt 0 -or $delta -gt 9) { return $null }
+    return $workerId
+  } catch {
+    return $null
+  }
+}
+
 function Start-RuntimeAndVerify([string]$Exe, [string]$Label) {
   if (-not (Test-Path -LiteralPath $Exe -PathType Leaf)) { throw "$Label executable is missing" }
   $working = Split-Path -Parent $Exe
+  $notBefore = (Get-Date).ToFileTimeUtc()
+  if (@(Get-RecoveryBackups).Count -ne 0) { throw "$Label restart refused with unresolved recovery backups" }
   $process = Start-Process -FilePath $Exe -ArgumentList '--start' -WorkingDirectory $working -PassThru
   $pidEvidence = Join-Path $StateRoot 'proxy_core.pid'
   $internetEvidence = Join-Path $StateRoot 'proxy_internet_backup.json'
@@ -322,16 +347,19 @@ function Start-RuntimeAndVerify([string]$Exe, [string]$Label) {
   for ($attempt = 0; $attempt -lt 60; $attempt++) {
     Start-Sleep -Milliseconds 500
     $process.Refresh()
-    if ($process.HasExited) {
-      throw "$Label runtime exited during restart with code $($process.ExitCode)"
+    if ($process.HasExited -and $process.ExitCode -ne 0) {
+      throw "$Label runtime launch failed with code $($process.ExitCode)"
     }
     if (
       (Test-Path -LiteralPath $pidEvidence -PathType Leaf) -and
       (Test-Path -LiteralPath $internetEvidence -PathType Leaf) -and
       (Test-Path -LiteralPath $envEvidence -PathType Leaf)
     ) {
-      Write-InstallLog "$Label runtime restart verified alive with recovery evidence; PID=$($process.Id)"
-      return
+      $workerId = Get-VerifiedRuntimePid $Exe $notBefore
+      if ($workerId) {
+        Write-InstallLog "$Label runtime restart verified alive with recovery evidence; PID=$workerId"
+        return
+      }
     }
   }
 
@@ -344,10 +372,15 @@ function Stop-TargetRuntimeBestEffort([string]$Exe) {
     if (@(Get-RecoveryBackups).Count -gt 0) {
       $stop = Start-Process -FilePath $Exe -ArgumentList '--stop' -Wait -PassThru
       Write-InstallLog "failed-handover target --stop exit code: $($stop.ExitCode)"
+      if ($stop.ExitCode -ne 0) { throw 'target network rollback failed' }
     }
+    Assert-RecoverySafe $Exe
     Stop-OwnedProcess $Exe
+    if (@(Get-OwnedProcesses $Exe).Count -ne 0) { throw 'target process still running' }
+    Assert-RecoverySafe $Exe
   } catch {
     Write-InstallLog "failed-handover target stop error: $($_.Exception.Message)"
+    throw
   }
 }
 
@@ -402,6 +435,7 @@ try {
     $previousExeHash = Get-Sha256 $previousExe
   }
   $previousStopped = $false
+  $intentCreated = $false
   $nativeAttempted = $false
   $nativeBefore = $null
   $nativeAccepted = $false
@@ -455,6 +489,22 @@ try {
     if ((Get-Sha256 $staged) -ine $manifest.application_sha256) { throw 'staged application SHA256 verification failed' }
     Write-InstallLog 'incoming application staged and verified before runtime handover'
 
+    if ($WinDivertPayloadRoot) {
+      # Advisory per-user fence only: it does not grant privileged recovery.
+      # Create before native or runtime changes, never overwrite another intent.
+      $intent = [ordered]@{
+        schema = 'arvectum.proxy.installer-handover.v1'
+        source_commit = [string]$manifest.source_commit
+        incoming_sha256 = [string]$manifest.application_sha256
+        previous_sha256 = $previousExeHash
+        previous_runtime_active = $previousRuntimeActive
+      } | ConvertTo-Json -Compress
+      New-Item -ItemType File -Path $HandoverIntentPath -Value $intent -ErrorAction Stop | Out-Null
+      $intentCreated = $true
+      if ((Get-Content -LiteralPath $HandoverIntentPath -Raw) -cne $intent) {
+        throw 'installer handover intent readback mismatch'
+      }
+    }
     Invoke-PreviousRollback $previousExe
     $previousStopped = $true
     Remove-StaleRecoveryRun $previousExe
@@ -494,11 +544,23 @@ try {
     }
 
     if (Test-Path -LiteralPath $old -PathType Leaf) { Remove-Item -LiteralPath $old -Force }
+    # This is the commit boundary. Failure removing the advisory receipt must
+    # not enter the rollback path after the predecessor has been discarded.
+    if ($intentCreated) {
+      try { Remove-Item -LiteralPath $HandoverIntentPath -Force -ErrorAction Stop }
+      catch { Write-InstallLog 'WARNING: committed handover receipt retained; explicit review required' }
+    }
     Write-InstallLog 'transactional runtime handover committed'
   } catch {
     $handoverError = $_
     Write-InstallLog "transactional handover failure: $($handoverError.Exception.Message)"
-    if ($incomingMoved) { Stop-TargetRuntimeBestEffort $targetExe }
+    if ($incomingMoved) {
+      try { Stop-TargetRuntimeBestEffort $targetExe }
+      catch {
+        Write-InstallLog 'CRITICAL: target recovery not verified; candidate EXE and recovery evidence retained'
+        throw $handoverError
+      }
+    }
 
     try {
       if ($incomingMoved -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
@@ -548,6 +610,7 @@ try {
         Write-InstallLog 'native predecessor identity unchanged after failed handover'
       }
     }
+    $previousRestartVerified = -not $previousRuntimeActive
     if ($previousStopped -and $rollbackVerified -and $nativeUnchanged -and $previousRuntimeActive -and $previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
       try {
         if (-not $previousExeHash -or (Get-Sha256 $previousExe) -ine $previousExeHash) {
@@ -555,10 +618,15 @@ try {
         }
         Assert-RecoverySafe $previousExe
         Start-RuntimeAndVerify $previousExe 'previous-version recovery'
+        $previousRestartVerified = $true
         Write-InstallLog 'previous runtime restored after failed handover'
       } catch {
         Write-InstallLog "CRITICAL: previous runtime restart failed after handover failure: $($_.Exception.Message)"
       }
+    }
+    if ($intentCreated -and $rollbackVerified -and $nativeUnchanged -and $previousRestartVerified) {
+      try { Remove-Item -LiteralPath $HandoverIntentPath -Force -ErrorAction Stop }
+      catch { Write-InstallLog 'WARNING: verified rollback receipt retained; explicit review required' }
     }
     if ($nativeAccepted -and -not $nativeUnchanged) {
       Write-InstallLog 'WARNING: native update succeeded before application failure; native rollback not verified'
