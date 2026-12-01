@@ -12,6 +12,9 @@ HELPER = ROOT / "installer/upgrade_helper.ps1"
 MOCKS = r"""
 $script:stopped = $false
 $script:nativeAttempted = $false
+function Assert-NativeInstallAdmission {
+  if ($env:APL_TEST_MODE -eq "legacy-layout") { throw "Legacy WinDivert installation requires separately verified migration; in-place install refused." }
+}
 function Get-NativeHandoverIdentity {
   if ($script:nativeAttempted) {
     if ($env:APL_TEST_MODE -eq 'native-unknown') { throw 'fixture native identity unavailable' }
@@ -178,6 +181,19 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
                 self.assertFalse(Path(str(exe)+suffix).exists(),log)
             if mode == "stop-fails" or corrupt:
                 self.assertNotIn("FIXTURE native invocation",log)
+            if mode == "legacy-layout":
+                self.assertNotIn("FIXTURE previous rollback",log)
+                self.assertNotIn("FIXTURE native invocation",log)
+                self.assertFalse(intent.exists(),log)
+                self.assertFalse((intent.parent/"installer-handover-backup").exists(),log)
+                preflight=subprocess.run([str(ps),"-NoProfile","-File",str(helper),
+                    "-PayloadRoot",str(payload),"-InstallRoot",str(target),"-PreflightOnly"],
+                    env=env,capture_output=True,timeout=30)
+                self.assertEqual(preflight.returncode,1)
+                self.assertIn("in-place install refused",log)
+                self.assertEqual(exe.read_bytes(),old)
+                self.assertEqual(mf.read_bytes(),old_mf)
+                self.assertEqual(repair.read_bytes(),b"old repair")
             if mode == "native-fails":
                 self.assertIn("application replacement not started; previous executable preserved",log)
                 self.assertNotIn("FIXTURE stop incoming",log)
@@ -196,6 +212,8 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
                 self.assertFalse((intent.parent/"installer-handover-backup").exists(),log)
                 self.assertIn("native handover accepted",log)
                 self.assertIn("transactional runtime handover committed",log)
+
+    def test_legacy_layout_refuses_before_stop(self): self.run_case("legacy-layout",active=True)
 
     def test_active_rejection(self): self.run_case("native-fails",active=True)
     def test_inactive_rejection(self): self.run_case("native-fails")

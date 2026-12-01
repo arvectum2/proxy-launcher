@@ -21,6 +21,7 @@ $script:startCount = 0
 function Test-Elevated { return $true }
 function Assert-Elevated {}
 function Select-NativeLayout {}
+function Assert-NativeInstallLayout {}
 function Enter-NativeLifecycle { return $null }
 function Get-MaintenanceRoot { return $env:APL_FIXTURE_ROOT }
 function Assert-OwnedServiceIdentity {
@@ -344,3 +345,31 @@ Write-Output "RETRY PASS"
                                   env=dict(os.environ,APL_FIXTURE_ROOT=str(root)),capture_output=True,timeout=30)
             self.assertEqual(result.returncode,0,result.stderr)
             self.assertIn(b"RETRY PASS",result.stdout)
+
+    def test_service_control_dacl_classifier(self):
+        with tempfile.TemporaryDirectory(prefix="apl-scm-acl-fixture-") as td:
+            source=HELPER.read_text(encoding="utf-8-sig")
+            script=Path(td)/"scm-fixture.ps1"
+            start=source.index("function Assert-ServiceDacl")
+            end=source.index("function Assert-ServiceControlBoundary",start)
+            script.write_text("$ErrorActionPreference='Stop'\n"+source[start:end]+r"""
+$good="D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)"
+Assert-ServiceDacl $good
+Assert-ServiceDacl ("O:BA"+$good)
+foreach ($grant in @("DC","RP","WP","DT","SD","WD","WO","GW","GA")) {
+    $rejected=$false
+    try { Assert-ServiceDacl ($good+"(A;;"+$grant+";;;BU)") } catch { $rejected=$true }
+    if (-not $rejected) { throw "unexpected untrusted service grant: $grant" }
+}
+foreach ($bad in @("O:BU"+$good,"O:BA","D:NO_ACCESS_CONTROL")) {
+    $rejected=$false
+    try { Assert-ServiceDacl $bad } catch { $rejected=$true }
+    if (-not $rejected) { throw "unexpected invalid descriptor acceptance" }
+}
+Write-Output "SERVICE DACL PASS"
+""",encoding="utf-8-sig")
+            ps=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            result=subprocess.run([str(ps),"-NoProfile","-File",str(script)],
+                                  capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn(b"SERVICE DACL PASS",result.stdout)

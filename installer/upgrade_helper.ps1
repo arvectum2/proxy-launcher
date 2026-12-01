@@ -232,6 +232,32 @@ function Get-MaintenanceKind([string]$ExistingRoot, [string]$ExistingExe, [strin
   return 'REPAIR'
 }
 
+function Assert-NativeInstallAdmission {
+  $common = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -Name 'Common AppData' -ErrorAction Stop).'Common AppData'
+  $programFiles = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion' -Name 'ProgramFilesDir' -ErrorAction Stop).ProgramFilesDir
+  if (-not $common -or $common -ine $env:ProgramData -or
+      -not $programFiles -or $programFiles -ine $env:ProgramFiles) { throw 'native installation roots unavailable' }
+  $legacy = Join-Path $common 'Arvectum\ProxyLauncher'
+  $protected = Join-Path $programFiles 'Arvectum-WinDivert'
+  $svc = Get-CimInstance Win32_Service -Filter "Name='ArvectumProxyWinDivertRouting'" -ErrorAction Stop
+  Assert-NativeInstallLayoutEvidence $legacy $protected $svc
+}
+
+function Assert-NativeInstallLayoutEvidence([string]$Legacy,[string]$Protected,$Service) {
+  # Early read-only refusal, before Inno writes ownership or stops the app.
+  # The elevated native helper independently repeats layout admission.
+  if ((Test-Path -LiteralPath (Join-Path $Legacy 'WinDivert')) -or
+      (Test-Path -LiteralPath (Join-Path $Legacy 'windivert-stack.json'))) {
+    throw 'Legacy WinDivert installation requires separately verified migration; in-place install refused.'
+  }
+  if ($null -ne $Service) {
+    $expected = '"' + (Join-Path $Protected 'WinDivert\ArvectumProxyWinDivertRoutingService.exe') + '"'
+    if ($Service.PathName -ine $expected) {
+      throw 'Foreign or legacy WinDivert service requires separately verified migration.'
+    }
+  }
+}
+
 function Get-NativeHandoverIdentity {
   # Observational comparison only. This is not an authority to perform
   # elevated rollback or to trust a user-writable service image.
@@ -438,12 +464,15 @@ try {
   # Preflight is intentionally observational. No --stop, process kill, Run-value
   # deletion, PID cleanup or installation-root mutation may occur before this exit.
   Assert-PreflightRecoverySafe $previousExe
+  $nativeProperty = $manifest.PSObject.Properties['windivert_stack_enabled']
+  if ($WinDivertPayloadRoot -or ($nativeProperty -and [bool]$nativeProperty.Value)) {
+    Assert-NativeInstallAdmission
+  }
   if ($PreflightOnly) {
     Write-InstallLog "=== INSTALL SESSION END: PASS (read-only preflight $maintenanceKind)"
     exit 0
   }
 
-  $nativeProperty = $manifest.PSObject.Properties['windivert_stack_enabled']
   if ($nativeProperty -and [bool]$nativeProperty.Value -ne [bool]$WinDivertPayloadRoot) {
     throw 'WinDivert payload admission mismatch'
   }

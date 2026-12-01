@@ -222,6 +222,15 @@ function Assert-NoForeignWinDivertDriverService {
             "Arvectum will not stop, delete, or reuse it." -f $imagePath
         )
     }
+    Assert-DriverControlBoundary
+}
+
+function Assert-DriverControlBoundary {
+    $key = Get-ItemProperty -LiteralPath (Get-WinDivertDriverRegistryPath) -ErrorAction Stop
+    if ($key.Type -ne 1 -or $key.Start -notin @(3,4)) {
+        throw "Unexpected WinDivert driver service configuration."
+    }
+    Assert-ServiceControlBoundary $WinDivertDriverServiceName
 }
 
 function Remove-OwnedWinDivertDriverService {
@@ -236,6 +245,7 @@ function Remove-OwnedWinDivertDriverService {
         return
     }
 
+    Assert-DriverControlBoundary
     $registryPath = Get-WinDivertDriverRegistryPath
     $service = try {
         Get-Service -Name $WinDivertDriverServiceName -ErrorAction Stop
@@ -382,6 +392,55 @@ function Write-Marker {
     }
 }
 
+function Assert-ServiceDacl([string]$Sddl) {
+    $descriptor = New-Object Security.AccessControl.RawSecurityDescriptor($Sddl)
+    if ($null -eq $descriptor.DiscretionaryAcl -or
+        -not ($descriptor.ControlFlags -band [Security.AccessControl.ControlFlags]::DiscretionaryAclPresent)) {
+        throw "Service DACL absent."
+    }
+    $trusted = @("S-1-5-18","S-1-5-32-544",
+        "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+    if ($descriptor.Owner -and $descriptor.Owner.Value -notin $trusted) {
+        throw "Unexpected service descriptor owner."
+    }
+    foreach ($ace in $descriptor.DiscretionaryAcl) {
+        if ($ace.AceType -notin @("AccessAllowed","AccessDenied")) {
+            throw "Unsupported service DACL ACE."
+        }
+        if ($ace.AceType -eq "AccessAllowed" -and $ace.SecurityIdentifier.Value -notin $trusted -and
+            ([long]$ace.AccessMask -band 0x500D0072)) {
+            throw "Untrusted service management grant."
+        }
+    }
+}
+
+function Assert-ServiceControlBoundary([string]$Name) {
+    if ($Name -notin @($ServiceName,$WinDivertDriverServiceName)) { throw "Unknown service identity." }
+    $sc = Join-Path $env:SystemRoot "System32\sc.exe"
+    $lines = @(& $sc sdshow $Name)
+    if ($LASTEXITCODE -ne 0) { throw "Service security descriptor read failed." }
+    $sddl = @($lines | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^(O:|G:|D:)' })
+    if ($sddl.Count -ne 1) { throw "Ambiguous service security descriptor." }
+    Assert-ServiceDacl $sddl[0]
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey("SYSTEM\CurrentControlSet\Services\$Name")
+    if ($null -eq $key) { throw "Service registry key absent." }
+    try {
+        $acl = $key.GetAccessControl()
+        $trusted = @("S-1-5-18","S-1-5-32-544",
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+        if ($acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -notin $trusted) {
+            throw "Untrusted service registry owner."
+        }
+        foreach ($rule in $acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])) {
+            if ($rule.AccessControlType -eq "Allow" -and $rule.IdentityReference.Value -notin $trusted -and
+                -not ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) -and
+                ([long]$rule.RegistryRights -band 0x500D0026)) {
+                throw "Untrusted service registry mutation grant."
+            }
+        }
+    } finally { $key.Dispose() }
+}
+
 function Assert-OwnedServiceIdentity {
     $service = Get-CimInstance Win32_Service -Filter "Name='$ServiceName'" -ErrorAction Stop
     if ($null -eq $service) { return }
@@ -390,6 +449,11 @@ function Assert-OwnedServiceIdentity {
         $service.StartMode -ne "Auto" -or $service.ServiceType -ne "Own Process") {
         throw "Foreign or modified WinDivert routing service identity; refusing maintenance."
     }
+    $dependencies = @(Get-ItemPropertyValue -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -Name DependOnService -ErrorAction Stop)
+    if ($dependencies.Count -ne 1 -or $dependencies[0] -ine "BFE") {
+        throw "Unexpected routing service dependencies."
+    }
+    Assert-ServiceControlBoundary $ServiceName
 }
 
 function Assert-PlainPath([string]$Path) {
@@ -691,7 +755,14 @@ function New-StackService {
     }
     New-Service @serviceArgs | Out-Null
 }
+function Assert-NativeInstallLayout {
+    if (-not $ProtectedLayout) {
+        throw "Legacy WinDivert installation requires separately verified migration; in-place install refused."
+    }
+}
+
 function Install-Stack {
+    Assert-NativeInstallLayout
     if (-not $SourceDirectory) { throw "SourceDirectory is required for Install." }
     Assert-Elevated
     $verified = Verify-Source -Directory $SourceDirectory

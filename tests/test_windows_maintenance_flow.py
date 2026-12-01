@@ -54,6 +54,7 @@ class WindowsMaintenanceFlowTests(unittest.TestCase):
         self.assertNotIn("Stop-Process", preflight_window)
         self.assertNotIn("Remove-ItemProperty", preflight_window)
         self.assertNotIn("Remove-StalePid", preflight_window)
+        self.assertIn("Assert-NativeInstallAdmission", preflight_window)
 
     def test_installer_defers_handover_until_postinstall(self):
         iss = self.read("installer/ArvectumProxyLauncher.iss")
