@@ -19,6 +19,13 @@ from tools.windows_coordinated_handover_lab import (
     Lab, NAMES, OLD, NEW, PREVIOUS, CANDIDATE, STAGE,
 )
 
+def fixture_python():
+    # Windows venv python.exe is a redirector. The process handle obtained
+    # by Popen belongs to it, not to the interpreter reporting readiness.
+    # The lab uses only stdlib, so bind the actual base interpreter directly.
+    return sys._base_executable if os.name == "nt" else sys.executable
+
+
 MAX_FRAME = 1024
 WORKER = """import sys,os,hashlib,json
 with open(sys.argv[1],'rb') as f: data=f.read(1024)
@@ -107,7 +114,7 @@ class ProcessPair:
         data=path.read_bytes()
         if data not in (OLD[role],NEW[role]):
             raise Rejected("unknown fixture bytes")
-        child=subprocess.Popen([sys.executable,"-I","-S","-u","-c",WORKER,str(path)],
+        child=subprocess.Popen([fixture_python(),"-I","-S","-u","-c",WORKER,str(path)],
                                stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                                close_fds=True)
         self.workers[role]=(child,None,None)

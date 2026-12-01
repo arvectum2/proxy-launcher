@@ -1,7 +1,14 @@
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot '..\out\windows-windivert-stack'),
-    [string]$StageDirectory = (Join-Path $PSScriptRoot '..\out\windows-windivert-stage')
+    [string]$OutputDirectory,
+    [string]$StageDirectory,
+    [switch]$SignNativeService,
+    [string]$CertificateThumbprint,
+    [string]$ExpectedPublisher,
+    [string]$TimestampUrl,
+    [ValidateSet('CurrentUser','LocalMachine')]
+    [string]$CertificateStoreLocation = 'CurrentUser',
+    [switch]$SkipTimestamp
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -10,8 +17,28 @@ if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
     throw 'Windows WinDivert stack bundle must be built on Windows.'
 }
 
+if ($SignNativeService) {
+    if ($CertificateThumbprint -notmatch '^[0-9A-Fa-f]{40}$' -or
+        [string]::IsNullOrWhiteSpace($ExpectedPublisher)) {
+        throw 'Native service signing requires explicit governed signer identity.'
+    }
+    if (-not $SkipTimestamp -and [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+        throw 'Native service production signing requires RFC 3161 timestamp URL.'
+    }
+    if ($SkipTimestamp -and ($env:GITHUB_ACTIONS -ne 'true' -or
+        $ExpectedPublisher -cne 'CN=Arvectum REL016 CI Authenticode Test')) {
+        throw 'Untimestamped native signing is restricted to the isolated REL-016 CI smoke.'
+    }
+} elseif ($SkipTimestamp -or $CertificateThumbprint -or $ExpectedPublisher -or $TimestampUrl) {
+    throw 'Native signing options require -SignNativeService.'
+}
+
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
+# Resolve defaults in the script body, not param binding in Windows PS 5.1.
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'out\windows-windivert-stack' }
+if (-not $StageDirectory) { $StageDirectory = Join-Path $root 'out\windows-windivert-stage' }
+
 
 function Full-Path([string]$Path) {
     if ([IO.Path]::IsPathRooted($Path)) {
@@ -106,6 +133,26 @@ foreach ($name in @(
     Copy-Item -LiteralPath (Join-Path $stage $name) -Destination (Join-Path $out $name)
 }
 
+if ($SignNativeService) {
+    $signOptions = @{
+        Mode = 'Sign'
+        Path = $serviceOut
+        CertificateThumbprint = $CertificateThumbprint
+        ExpectedPublisher = $ExpectedPublisher
+        CertificateStoreLocation = $CertificateStoreLocation
+        TimestampUrl = $TimestampUrl
+        SkipTimestamp = [bool]$SkipTimestamp
+    }
+    & (Join-Path $root 'tools\windows_authenticode.ps1') @signOptions
+    $nativeSignature = Get-AuthenticodeSignature -LiteralPath $serviceOut
+    if ($nativeSignature.Status.ToString() -cne 'Valid' -or
+        -not $nativeSignature.SignerCertificate -or
+        $nativeSignature.SignerCertificate.Thumbprint -ine $CertificateThumbprint -or
+        $nativeSignature.SignerCertificate.Subject -cne $ExpectedPublisher) {
+        throw 'Signed native service identity verification failed.'
+    }
+}
+# Hash only the final service bytes, after optional Authenticode signing.
 $dependencyManifest = Join-Path $out 'windivert-dependency.json'
 $manifest = [ordered]@{
     schema = 'arvectum.proxy.windows-windivert-build.v1'

@@ -18,6 +18,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$SetupPath,
 
+    [string]$NativeServicePath,
+
     [string]$ExpectedPublisher = $env:WINDOWS_SIGNING_EXPECTED_PUBLISHER,
 
     [string]$ExpectedThumbprint = $env:WINDOWS_SIGNING_CERT_THUMBPRINT,
@@ -221,12 +223,24 @@ $resolvedApplication = (Resolve-Path -LiteralPath $ApplicationPath).Path
 $resolvedSetup = (Resolve-Path -LiteralPath $SetupPath).Path
 $app = Get-SignatureEvidence -Path $resolvedApplication -Role 'application'
 $setup = Get-SignatureEvidence -Path $resolvedSetup -Role 'setup'
+$native = $null
+$artifacts = @($app, $setup)
+$targetPaths = @($resolvedApplication, $resolvedSetup)
+if (-not [string]::IsNullOrWhiteSpace($NativeServicePath)) {
+    $resolvedNative = (Resolve-Path -LiteralPath $NativeServicePath).Path
+    if ((Split-Path -Leaf $resolvedNative) -cne 'ArvectumProxyWinDivertRoutingService.exe') {
+        throw 'Native service evidence must identify the exact routing service executable.'
+    }
+    $native = Get-SignatureEvidence -Path $resolvedNative -Role 'native_service'
+    $artifacts += $native
+    $targetPaths += $resolvedNative
+}
 $motw = Get-MotwEvidence -Path $resolvedSetup
-$defender = Get-DefenderEvidence -TargetPaths @($resolvedApplication, $resolvedSetup)
+$defender = Get-DefenderEvidence -TargetPaths $targetPaths
 $expectedThumbprintNormalized = Normalize-Thumbprint $ExpectedThumbprint
 $failures = [System.Collections.Generic.List[string]]::new()
 
-foreach ($artifact in @($app, $setup)) {
+foreach ($artifact in $artifacts) {
     if ($artifact.signature_status -cne 'Valid') { Add-Failure $failures "$($artifact.role): Authenticode status is $($artifact.signature_status), expected Valid." }
     if (-not $artifact.code_signing_eku) { Add-Failure $failures "$($artifact.role): Code Signing EKU $CodeSigningEkuOid is absent." }
     if ($artifact.public_key_algorithm_oid -cne $RsaOid) { Add-Failure $failures "$($artifact.role): signer is not RSA." }
@@ -241,8 +255,12 @@ foreach ($artifact in @($app, $setup)) {
     }
 }
 
-if ($app.signer_thumbprint -and $setup.signer_thumbprint -and $app.signer_thumbprint -cne $setup.signer_thumbprint) {
-    Add-Failure $failures 'Application and Setup were not signed by the same governed certificate.'
+$signers = @($artifacts | Where-Object signer_thumbprint | ForEach-Object signer_thumbprint | Select-Object -Unique)
+if ($signers.Count -gt 1) {
+    Add-Failure $failures 'Application, Setup and native service were not signed by the same governed certificate.'
+}
+if ($null -eq $native) {
+    Add-Failure $failures 'Native service signature evidence is absent; supply -NativeServicePath.'
 }
 
 if ($RequireMotw -or $RequirePublicReady) {
@@ -273,18 +291,18 @@ if ($RequireNoSmartScreenWarning -and $SmartScreenOutcome -ne 'NoWarning') {
     Add-Failure $failures "No-warning acceptance requires SmartScreenOutcome=NoWarning, got $SmartScreenOutcome."
 }
 
-$signatureProfileReady = @($app, $setup) | Where-Object {
+$signatureProfileReady = $artifacts | Where-Object {
     $_.signature_status -ne 'Valid' -or -not $_.code_signing_eku -or $_.public_key_algorithm_oid -ne $RsaOid -or $_.rsa_key_bits -lt 3072 -or -not $_.chain_build
 }
 
 $classification = 'PUBLIC_SIGNATURE_READY_PHYSICAL_ACCEPTANCE_PENDING'
-if (@($signatureProfileReady).Count -gt 0) {
+if ($null -eq $native -or $signers.Count -gt 1 -or @($signatureProfileReady).Count -gt 0) {
     $classification = 'BLOCKED_NO_WINDOWS_PUBLIC_SIGNATURE'
 } elseif ($SmartScreenOutcome -in @('UnrecognizedAppUnknownPublisher', 'Blocked') -or ($SmartAppControlState -eq 'Enforced' -and $SmartAppControlLaunch -eq 'Blocked')) {
     $classification = 'BLOCKED_USER_FACING_TRUST'
 } elseif ($SmartScreenOutcome -eq 'UnrecognizedAppVerifiedPublisher') {
     $classification = 'PUBLIC_SIGNATURE_READY_REPUTATION_PENDING'
-} elseif ($SmartScreenOutcome -eq 'NoWarning' -and ($SmartAppControlState -ne 'Enforced' -or $SmartAppControlLaunch -eq 'Allowed')) {
+} elseif ($RequirePublicReady -and $failures.Count -eq 0 -and $SmartScreenOutcome -eq 'NoWarning' -and ($SmartAppControlState -ne 'Enforced' -or $SmartAppControlLaunch -eq 'Allowed')) {
     $classification = 'PUBLIC_TRUST_ESTABLISHED_ON_TEST_HOST'
 }
 
@@ -296,6 +314,8 @@ $evidence = [ordered]@{
     company = 'ООО «Арвектум»'
     application = $app
     setup = $setup
+    native_service = $native
+    native_service_package_binding_requires_separate_exact_artifact_evidence = $true
     mark_of_the_web = $motw
     defender = $defender
     microsoft_trusted_root_program_reference = $MicrosoftTrustedRootProgramReference

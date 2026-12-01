@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -139,6 +140,50 @@ class WindowsPublicTrustTests(unittest.TestCase):
             "tools/package_windows_portable_windivert.ps1",
             workflow,
         )
+
+    def test_native_service_signed_before_manifest_and_packaging(self):
+        builder = self.read("tools/build_windows_windivert_stack_bundle.ps1")
+        self.assertIn("[switch]$SignNativeService", builder)
+        self.assertIn("Native service production signing requires RFC 3161 timestamp URL.", builder)
+        self.assertLess(builder.index("@signOptions"), builder.index("sha256 = Hash $serviceOut"))
+        workflow = self.read(".github/workflows/windows-public-trust.yml")
+        self.assertLess(workflow.index("-SignNativeService"), workflow.index("Embed production WinDivert bootstrap into signed portable"))
+        self.assertIn("Portable native signed bytes mismatch.", workflow)
+        self.assertIn("Signed native manifest hash mismatch.", workflow)
+        self.assertIn("Installer native staged signed bytes mismatch.", workflow)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell admission")
+    def test_native_signing_admission_refuses_unsafe_options_before_build(self):
+        ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = ROOT/"tools/build_windows_windivert_stack_bundle.ps1"
+        cases = [
+            (["-SignNativeService"], "explicit governed signer identity"),
+            (["-SignNativeService","-CertificateThumbprint","1"*40,"-ExpectedPublisher","fixture"], "RFC 3161 timestamp URL"),
+            (["-SignNativeService","-CertificateThumbprint","1"*40,"-ExpectedPublisher","fixture","-SkipTimestamp"], "restricted to the isolated REL-016 CI smoke"),
+            (["-SkipTimestamp"], "require -SignNativeService"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="apl-sign-guard-") as td:
+            output = Path(td)/"output"
+            stage = Path(td)/"stage"
+            for args, expected in cases:
+                with self.subTest(expected=expected):
+                    result = subprocess.run([str(ps),"-NoProfile","-File",str(script),
+                                             "-OutputDirectory",str(output),"-StageDirectory",str(stage),*args],
+                                            capture_output=True,timeout=15)
+                    self.assertNotEqual(result.returncode,0)
+                    self.assertIn(expected.encode(),result.stderr)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(stage.exists())
+
+    def test_public_trust_gate_requires_native_service_evidence(self):
+        gate = self.read("tools/windows_public_trust_gate.ps1")
+        self.assertIn("[string]$NativeServicePath", gate)
+        self.assertIn("Native service signature evidence is absent", gate)
+        self.assertIn("foreach ($artifact in $artifacts)", gate)
+        self.assertIn("$null -eq $native -or $signers.Count -gt 1", gate)
+        self.assertIn("native_service = $native", gate)
+        self.assertIn("$RequirePublicReady -and $failures.Count -eq 0", gate)
+        self.assertIn("native_service_package_binding_requires_separate_exact_artifact_evidence = $true", gate)
 
     def test_authenticode_primitive_enforces_rsa_3072_profile(self):
         script = self.read("tools/windows_authenticode.ps1")

@@ -172,7 +172,11 @@ jobs:
         shell: pwsh
         run: |
           ./tools/build_windows_windivert_stack_bundle.ps1 `
-            -OutputDirectory 'out/windows-windivert-stack'
+            -OutputDirectory 'out/windows-windivert-stack' `
+            -SignNativeService `
+            -CertificateThumbprint '${{ steps.test_cert.outputs.thumbprint }}' `
+            -ExpectedPublisher '${{ steps.test_cert.outputs.subject }}' `
+            -SkipTimestamp
 
       - name: Embed production WinDivert bootstrap into signed portable
         shell: pwsh
@@ -217,6 +221,35 @@ jobs:
           ./tools/windows_authenticode.ps1 `
             -Mode Verify `
             -Path $setup.FullName `
+            -ExpectedPublisher '${{ steps.test_cert.outputs.subject }}'
+          $native = 'out/windows-windivert-stack/ArvectumProxyWinDivertRoutingService.exe'
+          ./tools/windows_authenticode.ps1 `
+            -Mode Verify `
+            -Path $native `
+            -ExpectedPublisher '${{ steps.test_cert.outputs.subject }}'
+          $manifest = Get-Content 'out/windows-windivert-stack/windivert-stack-build.json' -Raw | ConvertFrom-Json
+          $hash = (Get-FileHash -LiteralPath $native -Algorithm SHA256).Hash
+          if ($manifest.service.sha256 -ine $hash) { throw 'Signed native manifest hash mismatch.' }
+          $staged = 'out/installer-payload/windivert/ArvectumProxyWinDivertRoutingService.exe'
+          if ((Get-FileHash -LiteralPath $staged -Algorithm SHA256).Hash -ine $hash) {
+            throw 'Installer native staged signed bytes mismatch.'
+          }
+          ./tools/windows_authenticode.ps1 `
+            -Mode Verify `
+            -Path $staged `
+            -ExpectedPublisher '${{ steps.test_cert.outputs.subject }}'
+          $version = (Get-Content VERSION -Raw).Trim()
+          $portable = "out\public-signed\Arvectum-Proxy-Launcher-$version-windows-x64-portable.zip"
+          $verify = Join-Path $env:RUNNER_TEMP 'rel016-signed-native-check'
+          if (Test-Path $verify) { throw 'Unexpected prior REL-016 verification directory.' }
+          Expand-Archive -LiteralPath $portable -DestinationPath $verify
+          $embedded = Join-Path $verify 'WINDOWS_WINDIVERT/ArvectumProxyWinDivertRoutingService.exe'
+          if ((Get-FileHash -LiteralPath $embedded -Algorithm SHA256).Hash -ine $hash) {
+            throw 'Portable native signed bytes mismatch.'
+          }
+          ./tools/windows_authenticode.ps1 `
+            -Mode Verify `
+            -Path $embedded `
             -ExpectedPublisher '${{ steps.test_cert.outputs.subject }}'
           Write-Host 'APL-REL-016 ephemeral byte-order smoke PASS.'
 

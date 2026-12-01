@@ -130,6 +130,17 @@ Embedded Authenticode signing changes PE bytes. The release order is therefore f
 13. publish only the exact verified set
 ```
 
+For a WinDivert-enabled package, the privileged
+`ArvectumProxyWinDivertRoutingService.exe` is also a governed PE. Build it
+using `tools/build_windows_windivert_stack_bundle.ps1 -SignNativeService`
+with explicit `-CertificateThumbprint`, `-ExpectedPublisher`,
+`-TimestampUrl` and, if needed, `-CertificateStoreLocation`. Sign and
+verify it **before** generating its native build manifest and embedding
+the stack into either portable or installer. Keep the pinned third-party
+driver and DLL bytes unchanged. Verify the signed native hash in the
+portable, installer staging and exact installed candidate. The CI-only
+ephemeral certificate is not production provenance.
+
 Never calculate final hashes before the last embedded-signature byte change. Never sign the application after it has already been zipped without rebuilding the ZIP. Never run the Russian detached-signature ceremony over a set that will later be mutated by Authenticode.
 
 Canonical helpers:
@@ -204,6 +215,13 @@ For `-RequirePublicReady`, require:
 10. Defender enabled with no candidate-specific detection;
 11. actual SmartScreen outcome recorded;
 12. Smart App Control outcome recorded when enforced.
+
+The gate requires `-NativeServicePath` for the exact bundled/installed
+routing service. Its signature, publisher, signer, key profile and chain
+must pass the same checks; missing or invalid native evidence fails the
+gate. Supply separate exact package/manifest/installation binding evidence:
+an arbitrary signed service file is not evidence of the contents of Setup.
+The production RFC 3161 signing and timestamp evidence remain mandatory.
 
 The gate emits JSON evidence rather than relying on screenshots alone.
 

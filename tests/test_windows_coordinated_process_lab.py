@@ -11,10 +11,10 @@ import unittest
 
 from tools.windows_coordinated_handover_contract import Phase, Rejected
 from tools.windows_coordinated_handover_lab import Lab, PREVIOUS, CANDIDATE
-from tools.windows_coordinated_process_lab import Frames, ProcessPair, emit
+from tools.windows_coordinated_process_lab import Frames, ProcessPair, emit, fixture_python
 
 ROOT=Path(__file__).resolve().parents[1]
-COMMAND=[sys.executable,"-B","-m","tools.windows_coordinated_process_lab"]
+COMMAND=[fixture_python(),"-B","-m","tools.windows_coordinated_process_lab"]
 
 class ProcessLabTests(unittest.TestCase):
     @contextmanager
@@ -119,8 +119,8 @@ class ProcessLabTests(unittest.TestCase):
             Lab.create(td)
             owner=r"""
 import os,sys,subprocess,time
-from tools.windows_coordinated_process_lab import Frames,emit
-p=subprocess.Popen([sys.executable,"-B","-m","tools.windows_coordinated_process_lab",sys.argv[1]],
+from tools.windows_coordinated_process_lab import Frames,emit,fixture_python
+p=subprocess.Popen([fixture_python(),"-B","-m","tools.windows_coordinated_process_lab",sys.argv[1]],
     stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,close_fds=True)
 r=Frames(p.stdout)
 h=r.next(time.monotonic()+8)
@@ -128,7 +128,7 @@ emit(p.stdin,dict(session=h["session"],nonce=h["nonce"],seq=1,command="native"))
 assert r.next(time.monotonic()+8)["phase"]=="native_applied"
 os._exit(83)
 """
-            result=subprocess.run([sys.executable,"-B","-c",owner,td],cwd=ROOT,
+            result=subprocess.run([fixture_python(),"-B","-c",owner,td],cwd=ROOT,
                                   capture_output=True,timeout=15)
             self.assertEqual(result.returncode,83,result.stderr)
             end=time.monotonic()+12
@@ -140,8 +140,20 @@ os._exit(83)
                     if "locked" not in str(exc) or time.monotonic()>=end: raise
                     time.sleep(.15)
 
+    @unittest.skipUnless(sys.platform=="win32","Windows venv redirector")
+    def test_windows_venv_retains_actual_interpreter_identity(self):
+        with tempfile.TemporaryDirectory(prefix="apl-process-venv-") as td:
+            venv=Path(td)/"venv"
+            result=subprocess.run([fixture_python(),"-m","venv","--without-pip",str(venv)],
+                                  capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            result=subprocess.run([str(venv/"Scripts/python.exe"),"-B","-m","unittest",
+                                   "tests.test_windows_coordinated_process_lab.ProcessLabTests.test_real_worker_exit_refuses_observation"],
+                                  cwd=ROOT,capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+
     def test_real_deadline_rolls_back(self):
-        command=[sys.executable,"-B","-c",
+        command=[fixture_python(),"-B","-c",
                  "import sys; from tools.windows_coordinated_process_lab import serve; serve(sys.argv[1],3)"]
         with tempfile.TemporaryDirectory(prefix="apl-process-lab-") as td:
             with self.start(td,command) as (p,r,h):
