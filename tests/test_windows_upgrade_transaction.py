@@ -11,6 +11,14 @@ ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "installer/upgrade_helper.ps1"
 MOCKS = r"""
 $script:stopped = $false
+$script:nativeAttempted = $false
+function Get-NativeHandoverIdentity {
+  if ($script:nativeAttempted) {
+    if ($env:APL_TEST_MODE -eq 'native-unknown') { throw 'fixture native identity unavailable' }
+    if ($env:APL_TEST_MODE -in @('restart-fails','native-changed')) { return 'different native identity' }
+  }
+  return 'original native identity'
+}
 function Get-RecoveryBackups {
   if ($env:APL_TEST_ACTIVE -eq '1' -and -not $script:stopped) { return 'synthetic-backup' }
 }
@@ -24,7 +32,7 @@ function Remove-StaleRecoveryRun([string]$ExpectedExe) {}
 function Clear-StaleMaintenanceState([string]$ExpectedExe) {}
 function Start-RuntimeAndVerify([string]$Exe, [string]$Label) {
   Write-InstallLog "FIXTURE restart $Label"
-  if ($Label -eq 'new-version' -and $env:APL_TEST_MODE -eq 'restart-fails') { throw 'synthetic restart failure' }
+  if ($Label -eq 'new-version' -and $env:APL_TEST_MODE -in @('restart-fails','restart-fails-same')) { throw 'synthetic restart failure' }
   if ($Label -eq 'previous-version recovery' -and (Get-Sha256 $Exe) -ine $env:APL_TEST_PREVIOUS_SHA) { throw 'fixture old EXE not restored' }
 }
 function Stop-TargetRuntimeBestEffort([string]$Exe) { Write-InstallLog 'FIXTURE stop incoming' }
@@ -33,8 +41,9 @@ function Start-Process([string]$FilePath, [string]$ArgumentList, [switch]$Wait, 
       -not $Wait -or -not $PassThru -or -not $script:stopped) { throw 'unexpected native invocation' }
   $old = Join-Path $InstallRoot 'Arvectum Proxy Launcher.exe'
   if ($env:APL_TEST_PREVIOUS_SHA -and (Get-Sha256 $old) -ine $env:APL_TEST_PREVIOUS_SHA) { throw 'application replaced before native consent' }
+  $script:nativeAttempted = $true
   Write-InstallLog 'FIXTURE native invocation'
-  return [pscustomobject]@{ExitCode = $(if ($env:APL_TEST_MODE -eq 'native-fails') { 1 } else { 0 })}
+  return [pscustomobject]@{ExitCode = $(if ($env:APL_TEST_MODE -in @('native-fails','native-changed','native-unknown')) { 1 } else { 0 })}
 }
 """
 
@@ -137,13 +146,15 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
             if mode == "native-fails":
                 self.assertIn("application replacement not started; previous executable preserved",log)
                 self.assertNotIn("FIXTURE stop incoming",log)
-            if active and mode in ("native-fails","restart-fails"):
+            if active and mode in ("native-fails","restart-fails-same"):
                 self.assertIn("FIXTURE restart previous-version recovery",log)
             if mode == "stop-fails":
                 self.assertNotIn("FIXTURE restart",log)
-            if mode == "restart-fails":
+            if mode in ("restart-fails","restart-fails-same"):
                 self.assertIn("FIXTURE stop incoming",log)
+            if mode in ("restart-fails","native-changed","native-unknown"):
                 self.assertIn("native rollback not verified",log)
+                self.assertNotIn("FIXTURE restart previous-version recovery",log)
             if good:
                 self.assertIn("native handover accepted",log)
                 self.assertIn("transactional runtime handover committed",log)
@@ -160,3 +171,7 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
     def test_cached_repair_rejection(self): self.run_case("native-fails",cached=True)
 
     def test_cached_repair_with_real_stale_cleanup(self): self.run_case("success",cached=True,stale=True)
+
+    def test_restart_failure_identical_native(self): self.run_case("restart-fails-same",active=True)
+    def test_native_failure_changed_identity(self): self.run_case("native-changed",active=True)
+    def test_native_failure_unknown_identity(self): self.run_case("native-unknown",active=True)

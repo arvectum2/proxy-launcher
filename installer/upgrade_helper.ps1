@@ -214,6 +214,68 @@ function Get-MaintenanceKind([string]$ExistingRoot, [string]$ExistingExe, [strin
   return 'REPAIR'
 }
 
+function Get-NativeHandoverIdentity {
+  # Observational comparison only. This is not an authority to perform
+  # elevated rollback or to trust a user-writable service image.
+  $common = (Get-ItemProperty -LiteralPath 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders' -Name 'Common AppData' -ErrorAction Stop).'Common AppData'
+  if (-not $common -or $common -ine $env:ProgramData) { throw 'native common data path unavailable or inconsistent' }
+  $root = Join-Path $common 'Arvectum\ProxyLauncher'
+  $stack = Join-Path $root 'WinDivert'
+  $marker = Join-Path $root 'windivert-stack.json'
+  $svc = Get-CimInstance Win32_Service -Filter "Name='ArvectumProxyWinDivertRouting'" -ErrorAction Stop
+  $driver = Get-CimInstance Win32_SystemDriver -Filter "Name='WinDivert'" -ErrorAction Stop
+  if ($null -eq $svc -and -not (Test-Path -LiteralPath $stack) -and -not (Test-Path -LiteralPath $marker)) {
+    if ($null -ne $driver) { throw 'unowned native driver prevents handover identity verification' }
+    return 'absent'
+  }
+  if ($null -eq $svc -or -not (Test-Path -LiteralPath $stack -PathType Container) -or
+      -not (Test-Path -LiteralPath $marker -PathType Leaf)) { throw 'incomplete native handover identity' }
+  foreach ($path in @($common,$root,(Split-Path -Parent $root),$stack,$marker)) {
+    if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw 'native handover ancestor or marker is a reparse point'
+    }
+  }
+  $servicePath = Join-Path $stack 'ArvectumProxyWinDivertRoutingService.exe'
+  if ($svc.PathName -ine ('"' + $servicePath + '"') -or $svc.StartName -ine 'LocalSystem' -or
+      $svc.StartMode -ne 'Auto' -or $svc.ServiceType -ne 'Own Process' -or
+      $svc.State -notin @('Running','Stopped')) { throw 'unexpected native service identity' }
+  $names = @('ArvectumProxyWinDivertRoutingService.exe','WinDivert.dll','WinDivert64.sys','WinDivert-LICENSE','windivert-dependency.json')
+  $items = @(Get-ChildItem -LiteralPath $stack -Force)
+  if ($items.Count -ne $names.Count -or @($items | Where-Object { $_.PSIsContainer -or $_.Name -notin $names }).Count) {
+    throw 'unexpected native handover file set'
+  }
+  $files = [ordered]@{}
+  foreach ($name in $names) {
+    $path = Join-Path $stack $name
+    if ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+      throw 'native handover file is a reparse point'
+    }
+    $files[$name] = Get-Sha256 $path
+  }
+  $markerHash = Get-Sha256 $marker
+  $owned = Get-Content -LiteralPath $marker -Raw | ConvertFrom-Json
+  if ($owned.schema -cne 'arvectum.proxy.windows-windivert-stack.v1' -or
+      $owned.install_root -ine $stack -or $owned.service.name -cne 'ArvectumProxyWinDivertRouting' -or
+      $owned.service.filename -cne $names[0] -or $owned.service.sha256 -ine $files[$names[0]] -or
+      $owned.dependency.dll_sha256 -ine $files['WinDivert.dll'] -or
+      $owned.dependency.driver_sha256 -ine $files['WinDivert64.sys'] -or
+      $owned.dependency.license_sha256 -ine $files['WinDivert-LICENSE'] -or
+      (Get-Sha256 $marker) -ine $markerHash) {
+    throw 'native handover marker mismatch'
+  }
+  $driverIdentity = $null
+  if ($null -ne $driver) {
+    $driverIdentity = [ordered]@{path=[string]$driver.PathName; state=[string]$driver.State; mode=[string]$driver.StartMode}
+  }
+  return ([ordered]@{
+    service_path = [string]$svc.PathName
+    state = [string]$svc.State
+    marker_hash = $markerHash
+    files = $files
+    driver = $driverIdentity
+  } | ConvertTo-Json -Depth 5 -Compress)
+}
+
 function Invoke-WinDivertHandover($Manifest) {
   if (-not $WinDivertPayloadRoot) { return }
   $helper = Join-Path $PayloadRoot 'windivert_service_helper.ps1'
@@ -335,7 +397,13 @@ try {
   $old = "$targetExe.old"
   $previousRuntimeActive = @(Get-RecoveryBackups).Count -gt 0
   $targetExistedBefore = Test-Path -LiteralPath $targetExe -PathType Leaf
+  $previousExeHash = $null
+  if ($previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
+    $previousExeHash = Get-Sha256 $previousExe
+  }
   $previousStopped = $false
+  $nativeAttempted = $false
+  $nativeBefore = $null
   $nativeAccepted = $false
   $rollbackVerified = $false
   $replacementStarted = $false
@@ -392,6 +460,10 @@ try {
     Remove-StaleRecoveryRun $previousExe
     Assert-RecoverySafe $previousExe
     Clear-StaleMaintenanceState $targetExe
+    if ($WinDivertPayloadRoot) {
+      $nativeBefore = Get-NativeHandoverIdentity
+      $nativeAttempted = $true
+    }
     Invoke-WinDivertHandover $manifest
     $nativeAccepted = [bool]$WinDivertPayloadRoot
 
@@ -463,15 +535,32 @@ try {
       Write-InstallLog "application rollback error: $($_.Exception.Message)"
     }
 
-    if ($previousStopped -and $rollbackVerified -and $previousRuntimeActive -and $previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
+    $nativeUnchanged = -not $nativeAttempted
+    if ($nativeAttempted) {
       try {
+        $nativeUnchanged = ($nativeBefore -ceq (Get-NativeHandoverIdentity))
+      } catch {
+        Write-InstallLog "native rollback identity unavailable: $($_.Exception.Message)"
+      }
+      if (-not $nativeUnchanged) {
+        Write-InstallLog 'CRITICAL: native rollback not verified; automatic predecessor restart blocked'
+      } else {
+        Write-InstallLog 'native predecessor identity unchanged after failed handover'
+      }
+    }
+    if ($previousStopped -and $rollbackVerified -and $nativeUnchanged -and $previousRuntimeActive -and $previousExe -and (Test-Path -LiteralPath $previousExe -PathType Leaf)) {
+      try {
+        if (-not $previousExeHash -or (Get-Sha256 $previousExe) -ine $previousExeHash) {
+          throw 'previous executable rollback hash mismatch'
+        }
+        Assert-RecoverySafe $previousExe
         Start-RuntimeAndVerify $previousExe 'previous-version recovery'
         Write-InstallLog 'previous runtime restored after failed handover'
       } catch {
         Write-InstallLog "CRITICAL: previous runtime restart failed after handover failure: $($_.Exception.Message)"
       }
     }
-    if ($nativeAccepted) {
+    if ($nativeAccepted -and -not $nativeUnchanged) {
       Write-InstallLog 'WARNING: native update succeeded before application failure; native rollback not verified'
     }
     throw $handoverError

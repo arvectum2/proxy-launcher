@@ -461,7 +461,9 @@ function New-AdminDirectoryAcl {
 function Assert-AdminDirectory([string]$path) {
     Assert-PlainPath $path
     if (-not (Test-Path -LiteralPath $path -PathType Container)) { throw "Native maintenance directory absent." }
-    $actual = Get-Acl -LiteralPath $path
+    # Windows PowerShell 5.1 may inherit a PSModulePath from pwsh 7.
+    # Use its framework ACL API directly, with the same mandatory checks.
+    $actual = [IO.Directory]::GetAccessControl($path)
     if (-not $actual.AreAccessRulesProtected -or
         $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne "S-1-5-32-544") {
         throw "Native backup ACL verification failed."

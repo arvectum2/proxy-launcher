@@ -234,3 +234,29 @@ Write-Output "LOCK PASS"
             self.assertIn(b"LOCK PASS",result.stdout)
 
     def test_pending_backup_refuses_new_maintenance(self): self.run_case("pending")
+
+    def test_framework_acl_readback_without_security_module(self):
+        with tempfile.TemporaryDirectory(prefix="apl-native-acl-read-") as td:
+            root=Path(td)
+            ps=Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            source=HELPER.read_text(encoding="utf-8-sig")
+            start=source.index("function Assert-AdminDirectory")
+            end=source.index("function Get-MaintenanceRoot",start)
+            self.assertIn("[IO.Directory]::GetAccessControl($path)",source[start:end])
+            self.assertNotIn("Get-Acl",source[start:end])
+            script=root/"acl-read.ps1"
+            script.write_text(r"""
+$ErrorActionPreference = 'Stop'
+$acl = [IO.Directory]::GetAccessControl($env:APL_FIXTURE_ROOT)
+if (-not $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) {
+    throw "missing ACL owner"
+}
+if (Get-Module Microsoft.PowerShell.Security) {
+    throw "unexpected Security module load"
+}
+Write-Output "ACL READ PASS"
+""",encoding="utf-8-sig")
+            result=subprocess.run([str(ps),"-NoProfile","-File",str(script)],
+                env=dict(os.environ,APL_FIXTURE_ROOT=str(root)),capture_output=True,timeout=30)
+            self.assertEqual(result.returncode,0,result.stderr)
+            self.assertIn(b"ACL READ PASS",result.stdout)
