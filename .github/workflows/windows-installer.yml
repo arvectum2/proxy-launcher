@@ -79,6 +79,8 @@ jobs:
             tests.test_windows_installer_wdac_invocation `
             tests.test_windows_upgrade_transaction `
             tests.test_windows_native_transaction `
+            tests.test_windows_native_image_boundary `
+            tests.test_windows_coordinated_handover_contract `
             tests.test_windows_installer_windivert_workflow_contract `
             -v
 
