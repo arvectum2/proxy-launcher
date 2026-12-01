@@ -83,6 +83,7 @@ jobs:
             tests.test_windows_coordinated_handover_contract `
             tests.test_windows_coordinated_handover_lab `
             tests.test_windows_coordinated_process_lab `
+            tests.test_windows_legacy_migration_evidence `
             tests.test_windows_installer_windivert_workflow_contract `
             -v
 
