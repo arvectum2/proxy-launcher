@@ -6,6 +6,19 @@
 **Immutable predecessor:** `v0.2.5`  
 **Owner:** ООО «Арвектум»
 
+## Scope decision - 2026-12-01
+
+Owner explicitly defers production Authenticode signing: current product
+scope is internal use and open-source development on GitHub. REL-016 is
+not a blocker for internal unsigned candidate acceptance. Preserve the
+signed build path and its isolated CI tests for future use; do not procure
+certificates, change trust stores on customer/owner devices, or mark
+unsigned builds as publicly trusted. Existing third-party driver hash and
+signature pins, exact CI artifact provenance, protected service layout,
+ordinary-proxy recovery and physical functionality checks remain required.
+Public signed distribution remains a separate decision and acceptance gate.
+Source collaboration does not authorize publishing a new binary release.
+
 ## 1. Goal
 
 APL-REL-016 closes the gap between governed Arvectum release evidence and a Windows executable that an ordinary unmanaged Windows machine can identify as coming from a trusted software publisher.

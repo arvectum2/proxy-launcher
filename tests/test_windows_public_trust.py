@@ -209,6 +209,12 @@ class WindowsPublicTrustTests(unittest.TestCase):
         ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
         with tempfile.TemporaryDirectory(prefix="apl-signed-helper-guard-") as td:
             env = dict(os.environ, RUNNER_TEMP=td)
+            # Windows PowerShell 5.1 must discover its own module paths,
+            # not inherit the PowerShell 7 runner's module search path.
+            for key in list(env):
+                if key.casefold() == "psmodulepath":
+                    env.pop(key)
+
             result = subprocess.run([str(ps),"-NoProfile","-NonInteractive","-File",
                                      str(ROOT/"installer/windivert_service_helper.ps1"),
                                      "-Action","Status","-RequireSignedPayload"],
