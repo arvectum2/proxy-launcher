@@ -214,6 +214,8 @@ void HandleClient(
     if (restore) {
         ok = lifecycle->RestoreForCaller(
             request, caller_sid, &resources_verified, &error);
+    } else if (request.command == arvectum::windivert::ServiceCommand::kStatus) {
+        ok = lifecycle->StatusForCaller(request, caller_sid, &error);
     } else {
         ok = lifecycle->Apply(request, caller_sid, &error);
     }

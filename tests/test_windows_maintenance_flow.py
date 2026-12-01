@@ -9,6 +9,23 @@ class WindowsMaintenanceFlowTests(unittest.TestCase):
     def read(self, relative):
         return (ROOT / relative).read_text(encoding="utf-8-sig")
 
+    def test_uninstall_recovers_application_before_native_removal(self):
+        iss = self.read("installer/ArvectumProxyLauncher.iss")
+        step = iss[iss.index("function InitializeUninstall(): Boolean;"):]
+        self.assertLess(step.index("RunInstalledUninstallHelper(ErrorText)"),
+                        step.index("RunInstalledWinDivertUninstallHelper(ErrorText)"))
+        self.assertIn("exit;", step[:step.index("RunInstalledWinDivertUninstallHelper(ErrorText)")])
+
+    def test_ordinary_recovery_preserves_routing_policy_and_native_fence(self):
+        helper = self.read("installer/upgrade_helper.ps1")
+        policy = helper[helper.index("function Test-OrdinaryProxyRecovery"):helper.index("function Get-NativeHandoverIdentity")]
+        self.assertIn("app_exclusions.json", policy)
+        self.assertIn("windows_windivert_routing_ownership.json", policy)
+        self.assertNotIn("Remove-Item", policy)
+        self.assertIn("$nativeAfter -ceq 'absent'", helper)
+        self.assertIn("$ordinaryRecoveryBefore -and (Test-OrdinaryProxyRecovery)", helper)
+        self.assertIn("$rollbackVerified -and $nativeUnchanged -and ($previousRestartVerified", helper)
+
     def test_repair_is_cached_and_removed_with_the_install(self):
         iss = self.read("installer/ArvectumProxyLauncher.iss")
         self.assertIn('RepairExeName "Arvectum Proxy Launcher Repair.exe"', iss)
@@ -47,6 +64,7 @@ class WindowsMaintenanceFlowTests(unittest.TestCase):
         self.assertNotIn("Stop-Process", preflight_window)
         self.assertNotIn("Remove-ItemProperty", preflight_window)
         self.assertNotIn("Remove-StalePid", preflight_window)
+        self.assertIn("Assert-NativeInstallAdmission", preflight_window)
 
     def test_installer_defers_handover_until_postinstall(self):
         iss = self.read("installer/ArvectumProxyLauncher.iss")
@@ -60,7 +78,10 @@ class WindowsMaintenanceFlowTests(unittest.TestCase):
         self.assertIn("CacheRepairInstaller();", step)
         self.assertIn("InstallVerifiedPayload();", step)
         self.assertIn("CommitInstallOwnership();", step)
-        self.assertLess(step.index("CacheRepairInstaller();"), step.index("InstallVerifiedPayload();"))
+        native, legacy = step.split("#ifdef WinDivertStackPayloadDir", 1)[1].split("#else", 1)
+        self.assertIn("InstallVerifiedPayload();", native)
+        self.assertNotIn("CacheRepairInstaller();", native)
+        self.assertLess(legacy.index("CacheRepairInstaller();"), legacy.index("InstallVerifiedPayload();"))
         self.assertLess(step.index("InstallVerifiedPayload();"), step.index("CommitInstallOwnership();"))
 
     def test_install_ownership_marker_is_committed_only_after_verified_payload(self):

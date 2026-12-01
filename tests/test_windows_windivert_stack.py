@@ -179,6 +179,7 @@ def test_readiness_fails_when_marker_absent(
     monkeypatch.setattr(
         stack, "marker_path", lambda: str(tmp_path / "missing.json")
     )
+    monkeypatch.setattr(stack, "install_root", lambda: str(tmp_path/"WinDivert"))
     result = stack.windows_windivert_stack_readiness()
     assert result["ready"] is False
     assert result["state"] == "not_installed"
@@ -339,3 +340,30 @@ def test_portable_bootstrap_elevates_once_and_rechecks_readiness(
     assert args[args.index("-Action") + 1] == "Install"
     assert "-SourceCommit" in args
     assert args[args.index("-SourceCommit") + 1] == SOURCE_COMMIT
+
+def test_fixed_layout_selection(tmp_path):
+    common = tmp_path/"common"
+    pf = tmp_path/"pf"
+    legacy = common/"Arvectum"/"ProxyLauncher"
+    protected = pf/"Arvectum-WinDivert"
+    select = lambda: stack._select_native_product_root(str(common), str(pf))
+    assert select() == str(protected)
+    legacy.mkdir(parents=True)
+    assert select() == str(protected)
+    (legacy/stack.MARKER_FILENAME).write_text("{}")
+    assert select() == str(legacy)
+    protected.mkdir(parents=True)
+    import pytest
+    with pytest.raises(ValueError, match="ambiguous"):
+        select()
+    (legacy/stack.MARKER_FILENAME).unlink()
+    assert select() == str(protected)
+
+
+def test_ambiguous_layout_fails_closed(monkeypatch):
+    monkeypatch.setattr(stack,"_is_windows",lambda: True)
+    def conflict():
+        raise ValueError("ambiguous")
+    monkeypatch.setattr(stack,"install_root",conflict)
+    result=stack.windows_windivert_stack_readiness()
+    assert not result["ready"] and result["state"]=="layout_conflict"

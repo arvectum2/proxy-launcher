@@ -70,7 +70,9 @@ VersionInfoOriginalFileName={#SetupName}.exe
 ; All required files are compiled into the setup executable; no portable folder is consulted at install time.
 ; The application stays in {tmp} until the late transactional handover in ssPostInstall.
 Source: "{#PayloadDir}\Arvectum Proxy Launcher.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
+#ifndef WinDivertStackPayloadDir
 Source: "{#PayloadDir}\build_manifest.json"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "{#PayloadDir}\build_manifest.json"; Flags: dontcopy
 Source: "{#PayloadDir}\upgrade_helper.ps1"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\uninstall_helper.ps1"; DestDir: "{app}"; Flags: ignoreversion
@@ -105,6 +107,9 @@ Source: "..\INSTALL.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [UninstallDelete]
 Type: files; Name: "{app}\Arvectum Proxy Launcher.exe"
+#ifdef WinDivertStackPayloadDir
+Type: files; Name: "{app}\build_manifest.json"
+#endif
 Type: files; Name: "{app}\Arvectum Proxy Launcher.exe.new"
 Type: files; Name: "{app}\Arvectum Proxy Launcher.exe.old"
 Type: files; Name: "{app}\{#RepairExeName}"
@@ -119,6 +124,15 @@ Name: "{autoprograms}\Repair Arvectum Proxy Launcher"; Filename: "{app}\{#Repair
 ; No desktop shortcut: Desktop may itself be protected by Controlled Folder Access.
 
 [Code]
+var
+  PostInstallIncomplete: Boolean;
+
+function GetCustomSetupExitCode(): Integer;
+begin
+  Result := 0;
+  if PostInstallIncomplete then Result := 20;
+end;
+
 function RunEmbeddedHelper(const Helper, Arguments: String; var ErrorText: String): Boolean;
 var
   PowerShell, HelperPath: String;
@@ -195,26 +209,6 @@ begin
     RaiseException('InstallFailure: could not stage WinDivert build manifest.');
 end;
 
-function RunElevatedWinDivertInstall(var ErrorText: String): Boolean;
-var
-  PowerShell, HelperPath, Arguments: String;
-  ExitCode: Integer;
-begin
-  PrepareWinDivertTempPayload();
-  HelperPath := ExpandConstant('{tmp}\windivert_service_helper.ps1');
-  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
-  Arguments := '-NoProfile -ExecutionPolicy Bypass "' + HelperPath +
-    '" -Action Install -SourceDirectory "' +
-    ExpandConstant('{tmp}\windivert') +
-    '" -SourceCommit "{#WinDivertSourceCommit}"';
-  Result := Exec(PowerShell, Arguments, '', SW_HIDE,
-    ewWaitUntilTerminated, ExitCode);
-  if (not Result) or (ExitCode <> 0) then begin
-    ErrorText := 'InstallFailure: WinDivert service install failed with exit code ' +
-      IntToStr(ExitCode);
-    Result := False;
-  end;
-end;
 #endif
 
 function HelperArguments(const Extra: String): String;
@@ -224,6 +218,22 @@ begin
     '" -LegacyInstallRoot "' + ExpandConstant('{#LegacyAppDir}') + '"';
 #ifdef NativeStackPayloadDir
   Result := Result + ' -NativePayloadRoot "' + ExpandConstant('{tmp}\native') + '"';
+#endif
+#ifdef WinDivertStackPayloadDir
+  if Extra <> '-PreflightOnly' then
+    begin
+      Result := Result + ' -WinDivertPayloadRoot "' +
+        ExpandConstant('{tmp}\windivert') + '"';
+      if CompareText(ExpandConstant('{srcexe}'),
+          ExpandConstant('{app}\{#RepairExeName}')) = 0 then
+        Result := Result + ' -KeepRepairInstaller'
+      else
+        Result := Result + ' -RepairInstallerSource "' +
+          ExpandConstant('{srcexe}') + '"';
+    end;
+#endif
+#ifdef SignedWinDivertHelper
+  Result := Result + ' -RequireSignedWinDivertHelper';
 #endif
   if Extra <> '' then
     Result := Result + ' ' + Extra;
@@ -242,6 +252,9 @@ end;
 procedure InstallVerifiedPayload();
 var ErrorText: String;
 begin
+#ifdef WinDivertStackPayloadDir
+  PrepareWinDivertTempPayload();
+#endif
   if not RunEmbeddedHelper('upgrade_helper.ps1', HelperArguments(''), ErrorText) then
     RaiseException(ErrorText);
 end;
@@ -271,20 +284,23 @@ begin
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var ErrorText: String;
 begin
   if CurStep = ssPostInstall then begin
+    PostInstallIncomplete := True;
     // Finish ordinary Inno writes first. Only then perform the runtime/network
     // handover so an earlier Setup/CFA failure leaves the old runtime untouched.
+#ifdef WinDivertStackPayloadDir
+    // The helper performs native admission before replacing the EXE.
+    // Its transaction also stages and commits the verified repair cache.
+    InstallVerifiedPayload();
+#else
     CacheRepairInstaller();
     InstallVerifiedPayload();
-#ifdef WinDivertStackPayloadDir
-    if not RunElevatedWinDivertInstall(ErrorText) then
-      RaiseException(ErrorText);
 #endif
     // Commit ownership only after the exact application payload and runtime
     // handover have succeeded. A failed partial install must remain unowned.
     CommitInstallOwnership();
+    PostInstallIncomplete := False;
   end;
 end;
 
@@ -321,8 +337,13 @@ begin
     exit;
   end;
   PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+#ifdef SignedWinDivertHelper
+  Arguments := '-NoProfile -ExecutionPolicy AllSigned "' + HelperPath +
+    '" -Action Uninstall -RequireSignedPayload';
+#else
   Arguments := '-NoProfile -ExecutionPolicy Bypass "' + HelperPath +
     '" -Action Uninstall';
+#endif
   Result := ShellExec('runas', PowerShell, Arguments, '', SW_HIDE,
     ewWaitUntilTerminated, ExitCode);
   if (not Result) or (ExitCode <> 0) then begin
@@ -336,14 +357,15 @@ end;
 function InitializeUninstall(): Boolean;
 var ErrorText: String;
 begin
-#ifdef WinDivertStackPayloadDir
-  Result := RunInstalledWinDivertUninstallHelper(ErrorText);
+  // Restore the application's owned routes/network before removing native support.
+  Result := RunInstalledUninstallHelper(ErrorText);
   if not Result then begin
     SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
     exit;
   end;
-#endif
-  Result := RunInstalledUninstallHelper(ErrorText);
+#ifdef WinDivertStackPayloadDir
+  Result := RunInstalledWinDivertUninstallHelper(ErrorText);
   if not Result then
     SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
+#endif
 end;

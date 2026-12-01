@@ -441,6 +441,7 @@ void RoutingSession::SocketLoop() noexcept {
             if (stop_.load()) {
                 break;
             }
+            io_failed_.store(true);
             Sleep(1);
             continue;
         }
@@ -484,6 +485,7 @@ void RoutingSession::NetworkLoop() noexcept {
             if (stop_.load()) {
                 break;
             }
+            io_failed_.store(true);
             Sleep(1);
             continue;
         }
@@ -504,12 +506,14 @@ void RoutingSession::NetworkLoop() noexcept {
                 nullptr,
                 nullptr) ||
             tcp == nullptr) {
-            WinDivertSend(
+            if (!WinDivertSend(
                 network_handle_,
                 packet,
                 packet_length,
                 nullptr,
-                &address);
+                &address) && !stop_.load()) {
+                io_failed_.store(true);
+            }
             continue;
         }
 
@@ -552,12 +556,14 @@ void RoutingSession::NetworkLoop() noexcept {
                 &address,
                 0);
         }
-        WinDivertSend(
+        if (!WinDivertSend(
             network_handle_,
             packet,
             packet_length,
             nullptr,
-            &address);
+            &address) && !stop_.load()) {
+            io_failed_.store(true);
+        }
     }
 }
 
@@ -718,6 +724,7 @@ bool RoutingSession::Apply(
     socket_handle_ = socket_handle;
     network_handle_ = network_handle;
     stop_.store(false);
+    io_failed_.store(false);
 
     try {
         socket_thread_ =
@@ -799,6 +806,22 @@ bool RoutingSession::StopLocked(
         *error = "WinDivert handles did not close cleanly";
     }
     return ok;
+}
+
+bool RoutingSession::StatusForCaller(
+    const ServiceRequest& request, PSID caller_sid, std::string* error)
+{
+    std::lock_guard<std::mutex> guard(state_mutex_);
+    const bool active = socket_handle_ != INVALID_HANDLE_VALUE &&
+        network_handle_ != INVALID_HANDLE_VALUE && proxy_process_ != nullptr &&
+        !stop_.load() && !io_failed_.load() &&
+        WaitForSingleObject(proxy_process_, 0) == WAIT_TIMEOUT &&
+        StoredSidEquals(caller_sid_, caller_sid) &&
+        request.session_id == session_id_ && request.plan_digest == plan_digest_;
+    if (error != nullptr) {
+        *error = active ? "" : "WinDivert session not verified";
+    }
+    return active;
 }
 
 bool RoutingSession::RestoreForCaller(

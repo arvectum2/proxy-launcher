@@ -29,6 +29,16 @@ class ProcessSupervisionTests(unittest.TestCase):
             with mock.patch.object(core, "pid_path", return_value=str(path)):
                 self.assertEqual(core._read_pid(), record)
 
+    def test_windows_pid_writer_rejects_missing_creation_time(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "proxy_core.pid"
+            with mock.patch.object(core, "pid_path", return_value=str(path)), \
+                 mock.patch.object(core, "is_windows", return_value=True), \
+                 mock.patch.object(core, "_windows_process_creation_time", return_value=None), \
+                 mock.patch.object(core, "_log"):
+                self.assertFalse(core._write_pid_record(42, "C:/fixture.exe"))
+            self.assertFalse(path.exists())
+
     def test_legacy_pid_only_record_remains_unverified(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td) / "proxy_core.pid"

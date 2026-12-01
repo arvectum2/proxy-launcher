@@ -155,6 +155,11 @@ function Remove-StalePid {
 
 try {
   Write-MaintenanceLog '=== UNINSTALL SESSION START'
+  foreach ($name in @('installer-handover-pending.json','installer-handover-backup')) {
+    if (Test-Path -LiteralPath (Join-Path $StateRoot $name)) {
+      throw 'unresolved installer handover; uninstall blocked until verified recovery'
+    }
+  }
   $exe = Join-Path $InstallRoot 'Arvectum Proxy Launcher.exe'
   $backups = @(Get-RecoveryBackups)
 

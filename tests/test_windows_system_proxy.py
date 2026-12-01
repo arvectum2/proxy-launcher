@@ -304,8 +304,10 @@ class WindowsSystemProxyOwnershipTests(unittest.TestCase):
              mock.patch.object(core, "_enable_client_proxy_env", return_value=True) as env_enable, \
              mock.patch.object(core, "_enable_recovery_autostart", return_value=True) as recovery, \
              mock.patch.object(core, "_refresh_internet") as refresh, \
+             mock.patch.object(windows_system_proxy, "_verify_enabled_internet_state", return_value=True) as verify, \
              mock.patch.object(core, "_log"):
             self.assertTrue(windows_system_proxy.enable_system_proxy())
+        verify.assert_called_once_with(settings)
 
         set_value.assert_any_call(
             "AutoConfigURL",
@@ -317,6 +319,54 @@ class WindowsSystemProxyOwnershipTests(unittest.TestCase):
         env_enable.assert_called_once_with(8181)
         recovery.assert_called_once_with()
         refresh.assert_called_once_with()
+
+    def test_post_refresh_repair_is_bounded_and_exact(self):
+        settings = dict(core.DEFAULT_SETTINGS)
+        saved = self._internet_snapshot()
+        saved["AutoDetect"] = {"exists": False, "value": None}
+        expected = windows_system_proxy._applied_internet_state(saved, settings)
+        absent = dict(expected, AutoDetect=saved["AutoDetect"])
+        foreign = dict(expected, AutoDetect={"exists": True, "value": 1})
+        manual = dict(absent, ProxyServer={"exists": True, "value": "foreign:80"})
+        for states, result, writes in (
+            ([expected], True, 0),
+            ([absent, absent, expected], True, 1),
+            ([absent, absent, absent], False, 1),
+            ([foreign], False, 0),
+            ([absent, manual], False, 0),
+            ([manual], False, 0),
+            ([None], False, 0),
+            ([dict(absent, AutoDetect="bad")], False, 0),
+            ([dict(expected, ProxyEnable={"exists": "true", "value": 0})], False, 0),
+        ):
+            with self.subTest(result=result, writes=writes, states=len(states)), tempfile.TemporaryDirectory() as td:
+                path = Path(td) / "backup.json"
+                path.write_text(json.dumps(saved), encoding="utf-8")
+                with mock.patch.object(core, "_internet_backup_path", return_value=str(path)), \
+                     mock.patch.object(core, "_read_internet_settings", side_effect=states), \
+                     mock.patch.object(core, "_reg_set", return_value=True) as write, \
+                     mock.patch.object(core, "_refresh_internet") as refresh:
+                    self.assertEqual(windows_system_proxy._verify_enabled_internet_state(settings), result)
+                    self.assertEqual(write.call_count, writes)
+                    self.assertEqual(refresh.call_count, writes)
+                    if writes:
+                        write.assert_called_once_with("AutoDetect", "0", "REG_DWORD")
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), saved)
+
+    def test_enable_failed_readback_retains_recovery_on_foreign_state(self):
+        with mock.patch.object(core, "is_windows", return_value=True), \
+             mock.patch.object(core, "load_settings", return_value=dict(core.DEFAULT_SETTINGS)), \
+             mock.patch.object(core, "_save_internet_backup", return_value=True), \
+             mock.patch.object(core, "_reg_set", return_value=True), \
+             mock.patch.object(core, "_enable_client_proxy_env", return_value=True), \
+             mock.patch.object(core, "_enable_recovery_autostart", return_value=True), \
+             mock.patch.object(windows_system_proxy, "_verify_enabled_internet_state", return_value=False), \
+             mock.patch.object(core, "_restore_internet_backup", return_value=False), \
+             mock.patch.object(core, "_disable_client_proxy_env", return_value=True), \
+             mock.patch.object(core, "_disable_recovery_autostart") as disable, \
+             mock.patch.object(core, "_refresh_internet"), mock.patch.object(core, "_log"):
+            self.assertFalse(windows_system_proxy.enable_system_proxy())
+        disable.assert_not_called()
 
     def test_system_proxy_enabled_requires_exclusive_apl_pac_route(self):
         settings = dict(core.DEFAULT_SETTINGS)

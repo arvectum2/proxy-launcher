@@ -107,6 +107,20 @@ def test_desktop_embedded_catalogs_have_core_parity():
     assert catalogs['en']['Журнал'] == 'Log'
 
 
+def test_windows_routing_loss_warning_is_localized_in_every_catalog():
+    import desktop_i18n as desktop
+    keys = desktop._ROUTING_STATUS_COPY["en"]
+    assert set(desktop._ROUTING_STATUS_COPY) == set(desktop.SUPPORTED)
+    for code in desktop.SUPPORTED:
+        pair = desktop._ROUTING_STATUS_COPY[code]
+        assert len(pair) == 2 and all(text.strip() for text in pair)
+        assert "WinDivert" in pair[1]
+        if code != "en":
+            assert all(text != key for key, text in zip(keys, pair)), code
+        assert tuple(desktop.CATALOGS[code][key] for key in keys) == pair
+        assert all("\ufffd" not in text and "???" not in text for text in pair), code
+
+
 def test_existing_private_network_rules_not_retranslated():
     source = (ROOT / 'mobile/android/app/src/main/java/ru/arvectum/proxylauncher/MainActivity.kt').read_text()
     # These are backend-protocol and diagnostic clean-up anchors, not UI labels.

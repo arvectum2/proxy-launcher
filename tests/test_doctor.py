@@ -119,6 +119,13 @@ class DoctorEvaluationTests(unittest.TestCase):
         self.assertEqual(recovery["status"], doctor.PASS)
         self.assertIn("active proxy session", recovery["summary"])
 
+    def test_degraded_routing_prevents_healthy_report_even_with_active_pac(self):
+        snapshot = healthy_snapshot()
+        snapshot["sections"]["proxy_state"]["data"]["application_routing_health"] = "degraded"
+        report = doctor.evaluate_snapshot(snapshot)
+        self.assertEqual(report["overall"], doctor.FAIL)
+        self.assertEqual(check_map(report)["state.engine_proxy"]["status"], doctor.FAIL)
+
     def test_engine_stopped_with_windows_proxy_enabled_is_fail(self):
         snapshot = healthy_snapshot()
         snapshot["sections"]["proxy_state"]["data"]["engine_running"] = False

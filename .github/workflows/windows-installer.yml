@@ -77,6 +77,13 @@ jobs:
             tests.test_windows_app_control_legacy_baseline `
             tests.test_windows_app_control_final_local_gate `
             tests.test_windows_installer_wdac_invocation `
+            tests.test_windows_upgrade_transaction `
+            tests.test_windows_native_transaction `
+            tests.test_windows_native_image_boundary `
+            tests.test_windows_coordinated_handover_contract `
+            tests.test_windows_coordinated_handover_lab `
+            tests.test_windows_coordinated_process_lab `
+            tests.test_windows_legacy_migration_evidence `
             tests.test_windows_installer_windivert_workflow_contract `
             -v
 
@@ -219,6 +226,19 @@ jobs:
             throw
           }
 
+      - name: Stage RC failure diagnostics
+        if: failure()
+        shell: pwsh
+        run: |
+          $dir = 'out/rc-failure-logs'
+          New-Item -ItemType Directory -Force $dir | Out-Null
+          Get-ChildItem -LiteralPath $env:RUNNER_TEMP -Filter 'apl-*.log' -File |
+            Copy-Item -Destination $dir
+          $helperLog = Join-Path $env:LOCALAPPDATA 'Arvectum/ProxyLauncher/install.log'
+          if (Test-Path -LiteralPath $helperLog -PathType Leaf) {
+            Copy-Item -LiteralPath $helperLog -Destination (Join-Path $dir 'install.log')
+          }
+
       - name: Upload RC failure diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
@@ -234,7 +254,7 @@ jobs:
             out/installer-payload/build_manifest.json
             out/windows-windivert-stack/windivert-stack-build.json
             out/windows-windivert-stack/windivert-dependency.json
-            ${{ runner.temp }}/apl-*.log
+            out/rc-failure-logs/*.log
 
       - name: Upload canonical Windows installer RC and acceptance evidence
         uses: actions/upload-artifact@v4

@@ -31,6 +31,25 @@ function Assert-Sha256 {
     return $Actual
 }
 
+function Receive-PinnedArchive([string]$Path) {
+    for ($attempt=1; $attempt -le 3; $attempt++) {
+        # Retry the same public release asset, not an expired signed redirect.
+        # The canonical URL and all digest/signer pins remain unchanged.
+        $uri = if ($attempt -eq 1) { $ReleaseUrl } else {
+            $ReleaseUrl + "?apl_retry=" + [Guid]::NewGuid().ToString("N")
+        }
+        try {
+            Invoke-WebRequest -Uri $uri -OutFile $Path -UseBasicParsing -TimeoutSec 90
+            return
+        } catch {
+            if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+            if ($attempt -eq 3) { throw "Official WinDivert archive download failed after three attempts." }
+            Write-Warning "Official WinDivert archive download attempt $attempt failed; retrying."
+            Start-Sleep -Seconds (2*$attempt)
+        }
+    }
+}
+
 $TempRoot = Join-Path ([System.IO.Path]::GetTempPath()) (
     "arvectum-windivert-" + [Guid]::NewGuid().ToString("N")
 )
@@ -43,7 +62,7 @@ try {
         Copy-Item -LiteralPath $ResolvedArchive -Destination $ArchivePath -Force
     }
     else {
-        Invoke-WebRequest -Uri $ReleaseUrl -OutFile $ArchivePath -UseBasicParsing
+        Receive-PinnedArchive $ArchivePath
     }
 
     $ArchiveHash = Assert-Sha256 -Path $ArchivePath -Expected $ArchiveSha256

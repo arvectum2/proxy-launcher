@@ -40,10 +40,19 @@ def test_install_verifies_source_and_rejects_foreign_driver_before_mutation():
         "$verified = Verify-Source -Directory $SourceDirectory"
     )
     foreign_guard = install.index("Assert-NoForeignWinDivertDriverService")
-    remove = install.index("Remove-OwnedService")
-    driver_cleanup = install.index("Remove-OwnedWinDivertDriverService")
-    copy = install.index("Copy-Item")
-    assert verify < foreign_guard < remove < driver_cleanup < copy
+    snapshot = install.index("$previous = Get-InstalledSnapshot")
+    stop = install.index("Stop-StackService")
+    backup = install.index("$backup = New-ProtectedBackup")
+    assert verify < foreign_guard < snapshot < backup < stop
+    # Never remove a driver during successful install or predecessor rollback.
+    # The sole exception is verified fresh-candidate rollback.
+    body = install.split("function Uninstall-Stack", 1)[0]
+    rollback = body[body.index("if ($freshServiceCreated) {"):]
+    assert body.count("Remove-OwnedWinDivertDriverService") == 1
+    assert rollback.index("Remove-OwnedService") < rollback.index("Assert-NoForeignWinDivertDriverService") < rollback.index("Remove-OwnedWinDivertDriverService")
+    assert rollback.index("Fresh rollback driver registration remains") < rollback.index("if ($freshRootCreated)")
+    assert "Assert-OwnedServiceIdentity" in text
+    assert "native rollback verified" in install
 
     guard = text[
         text.index("function Assert-NoForeignWinDivertDriverService"):
@@ -69,7 +78,12 @@ def test_dependency_is_exact_hash_and_signer_pinned():
         "043589F75FCE2795E7F2CC3E526D46784D5DDAB3"
         in text
     )
-    assert "Get-AuthenticodeSignature" not in text
+    # Third-party driver pinning remains unchanged; Authenticode validation
+    # is separately required for the governed first-party signed path.
+    verify = text[text.index("function Verify-Source"):text.index("function Get-InstalledSnapshot")]
+    assert "Get-AuthenticodeSignature" not in verify
+    assert "Get-EmbeddedSignerThumbprint" in verify
+    assert "Get-AuthenticodeSignature" in text[text.index("function Get-GovernedNativeSigner"):text.index("function Invoke-SelfElevated")]
     assert "CreateFromSignedFile" in text
     assert "Get-EmbeddedSignerThumbprint" in text
 
@@ -142,13 +156,16 @@ def test_inno_embeds_windivert_stack_and_helper_owns_uac():
     assert "windivert-dependency.json" in script
     assert "windivert-stack-build.json" in script
     assert "windivert_service_helper.ps1" in script
-    install_section = script[
-        script.index("function RunElevatedWinDivertInstall"):
-        script.index("function HelperArguments")
+    upgrade = (ROOT / "installer" / "upgrade_helper.ps1").read_text(encoding="utf-8")
+    install_section = upgrade[
+        upgrade.index("function Invoke-WinDivertHandover"):
+        upgrade.index("function Start-RuntimeAndVerify")
     ]
-    assert "Result := Exec(PowerShell, Arguments" in install_section
-    assert "ShellExec('runas'" not in install_section
+    assert "Start-Process -FilePath $powershell" in install_section
+    assert "-Verb RunAs" not in install_section
     assert "-Action Install -SourceDirectory" in install_section
+    assert "Invoke-WinDivertHandover $manifest" in upgrade
+    assert "RunElevatedWinDivertInstall" not in script
     assert "function Invoke-SelfElevated" in helper
     assert "Start-Process -FilePath $powershell -Verb RunAs" in helper
     assert "apl-windivert-service-helper.log" in helper

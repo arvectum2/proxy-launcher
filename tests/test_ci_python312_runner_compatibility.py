@@ -16,6 +16,20 @@ AFFECTED = (
 
 
 class CISetupPythonRunnerContract(unittest.TestCase):
+    def test_pinned_cross_platform_contracts_keep_runner_and_utf8(self):
+        for name in ("apl-ip-003-canonical-source", "config-security", "doctor",
+                     "structured-logging", "windows-authenticode", "windows-diagnostics",
+                     "windows-public-trust"):
+            with self.subTest(workflow=name):
+                content = (WORKFLOWS / (name + ".yml")).read_text(encoding="utf-8")
+                self.assertIn("ubuntu-24.04", content)
+                self.assertIn("python-version: '3.12.10'", content)
+                if name != "windows-public-trust":
+                    self.assertNotIn("ubuntu-latest", content)
+                if name in ("config-security", "doctor", "structured-logging", "windows-diagnostics"):
+                    self.assertIn("PYTHONUTF8: '1'", content)
+                    self.assertIn("python -m unittest discover -s tests -v", content)
+
     def test_exact_python_build_pin_is_kept(self):
         pinned = (ROOT / "BUILD_PYTHON_VERSION").read_text(encoding="utf-8").strip()
         self.assertEqual(pinned, "3.12.10")

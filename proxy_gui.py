@@ -835,8 +835,10 @@ class ApplicationExclusionsDialog(tk.Toplevel):
         self.grab_set()
         self.resizable(True, True)
         self.result = False
+        self._loaded_identities = None
         try:
-            self.identities = list(core.load_application_exclusions())
+            self._loaded_identities = tuple(core.load_application_exclusions())
+            self.identities = list(self._loaded_identities)
         except Exception as exc:
             self.identities = []
             messagebox.showerror(
@@ -1013,7 +1015,21 @@ class ApplicationExclusionsDialog(tk.Toplevel):
         self.identities = []
         self._refresh()
 
+    def _exclusion_snapshot_current(self):
+        try:
+            return (self._loaded_identities is not None and
+                    tuple(core.load_application_exclusions()) == self._loaded_identities)
+        except Exception:
+            return False
+
     def _save(self):
+        if not self._exclusion_snapshot_current():
+            messagebox.showerror(
+                APP_NAME,
+                tr("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0438\u0441\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0439. %s") % "EXCLUSIONS_SNAPSHOT_CHANGED",
+                parent=self,
+            )
+            return
         if os.name == "nt" and self.identities:
             capability = core.application_exclusion_capability(sys.platform)
             if (
@@ -1043,6 +1059,15 @@ class ApplicationExclusionsDialog(tk.Toplevel):
                         parent=self,
                     )
                     return
+        # Bootstrap may display UAC and take time. Revalidate the original
+        # readable snapshot before persisting the user's edited list.
+        if not self._exclusion_snapshot_current():
+            messagebox.showerror(
+                APP_NAME,
+                tr("\u041d\u0435 \u0443\u0434\u0430\u043b\u043e\u0441\u044c \u0441\u043e\u0445\u0440\u0430\u043d\u0438\u0442\u044c \u0438\u0441\u043a\u043b\u044e\u0447\u0435\u043d\u0438\u044f \u043f\u0440\u0438\u043b\u043e\u0436\u0435\u043d\u0438\u0439. %s") % "EXCLUSIONS_SNAPSHOT_CHANGED",
+                parent=self,
+            )
+            return
         try:
             saved = core.save_application_exclusions(self.identities)
         except Exception as exc:
@@ -1064,13 +1089,22 @@ LEGACY_ORPHANED_PAC_DIAGNOSTIC = tr("ОБНАРУЖЕН СТАРЫЙ PAC ARVECTU
 
 
 def _final_status_view(running, enabled, pending, orphaned_pac, stale_proxy,
-                       platform_label="Windows", transport_health=None):
+                       platform_label="Windows", transport_health=None, routing_health=None):
     """Return the user-facing final state for the launcher.
 
     Single-instance activation keeps low-level engine/PAC details out of the primary status
     label and makes every stable state answer two questions: what is happening
     now, and what (if anything) the user should do next.
     """
+    if routing_health == "degraded":
+        return {
+            "key": "routing_degraded",
+            "label": tr("Application exclusions unverified"),
+            "color": MINT_LIGHT,
+            "hint": tr("WinDivert exclusions may not be active. Restore network settings and reconnect."),
+            "can_on": False, "can_off": bool(running), "can_check": True,
+            "restore_primary": True, "show_orphan_action": False,
+        }
     if running and enabled and transport_health in ("unavailable", "degraded", "unknown"):
         messages = {
             "unavailable": (
@@ -1236,6 +1270,17 @@ class Launcher:
     def _build_classic_main(self):
         self._build_adaptive_desktop_main(native_macos=False)
 
+    @staticmethod
+    def _fit_desktop_wrap(label):
+        """Fit wrapped labels to the actual stretched grid cell."""
+        def resize(event):
+            if event.width <= 4:
+                return
+            width = min(650, event.width - 4)
+            if int(str(label.cget("wraplength"))) != width:
+                label.configure(wraplength=width)
+        label.bind("<Configure>", resize, add="+")
+
     def _build_adaptive_desktop_main(self, native_macos=False):
         """Shared adaptive information architecture with platform-native styling."""
         self.root.resizable(True, True)
@@ -1317,10 +1362,11 @@ class Launcher:
         )
         self.profile_summary.grid(row=1, column=0, sticky="w", pady=(18, 0))
         self.status_hint = ttk.Label(
-            home, text="", justify="left", anchor="w", wraplength=650,
+            home, text="", justify="left", anchor="w", wraplength=600,
             style="MacSecondary.TLabel" if native_macos else "TLabel",
         )
         self.status_hint.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        self._fit_desktop_wrap(self.status_hint)
         self.btn_primary = ttk.Button(
             home,
             text=tr("Подключиться"),
@@ -1343,12 +1389,14 @@ class Launcher:
             profiles, text=tr("Профили прокси"),
             style="MacSection.TLabel" if native_macos else "TLabel",
         ).grid(row=0, column=0, sticky="w")
-        ttk.Label(
+        profile_help = ttk.Label(
             profiles,
             text=tr("Управляйте прокси и их приоритетом. На Главной остаётся только текущий контекст подключения."),
-            justify="left", wraplength=650,
+            justify="left", wraplength=600,
             style="MacSecondary.TLabel" if native_macos else "TLabel",
-        ).grid(row=1, column=0, sticky="ew", pady=(7, 14))
+        )
+        profile_help.grid(row=1, column=0, sticky="ew", pady=(7, 14))
+        self._fit_desktop_wrap(profile_help)
         ttk.Button(
             profiles, text=tr("Профили прокси…"),
             style="MacPrimary.TButton" if native_macos else "Mint.TButton",
@@ -1438,12 +1486,14 @@ class Launcher:
         self.autostart_check.grid(row=6, column=0, sticky="w", pady=(18, 0))
         if portable_fallback:
             self.autostart_check.state(["disabled"])
-        ttk.Label(
+        maintenance_help = ttk.Label(
             settings,
             text=tr("Сервисные действия вынесены с Главной, чтобы ежедневное подключение оставалось простым."),
-            justify="left", wraplength=650,
+            justify="left", wraplength=600,
             style="MacFooter.TLabel" if native_macos else "TLabel",
-        ).grid(row=7, column=0, sticky="w", pady=(9, 0))
+        )
+        maintenance_help.grid(row=7, column=0, sticky="ew", pady=(9, 0))
+        self._fit_desktop_wrap(maintenance_help)
         footer_text = (
             "Arvectum · %s · arvectum.com" % APP_VERSION
             if native_macos
@@ -1727,7 +1777,12 @@ class Launcher:
         if not running and not pending and not orphaned_pac:
             stale_proxy = core.stale_system_proxy()
 
+        routing_health = None
+        if os.name == "nt":
+            from windows_windivert_controller import routing_session_health
+            routing_health = routing_session_health(core, running)
         view = _final_status_view(
+            routing_health=routing_health,
             running=running,
             enabled=enabled,
             pending=pending,

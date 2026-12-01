@@ -56,7 +56,7 @@
 |---|---|---|
 | P1 | Android | Проверить RuStore 0.1.38(39), устранить конкретные замечания; затем матрица parity с iOS: QR, импорт, backup, native transports, subscriptions; Keystore/VpnService и независимый per-app egress |
 | P1 | Windows APL-ROUTE | Сверить #241/#243 и открытые #237/#234/#233; install/portable, физический DIRECT/PROXY, crash/reboot rollback; подготовить отдельный v0.2.17+ |
-| P1 | Windows APL-REL-016 | Обновить PR #161; Authenticode/SmartScreen, поставщик, расходы и ключи по отдельному решению |
+| Deferred | Windows APL-REL-016 | 01.12.2026: owner deferred production signing and public publisher trust. Internal unsigned Windows builds and open-source development are the active scope; exact CI provenance, dependency pins, recovery and device QA remain required. |
 | P1 | macOS | Store: сон/длительные соединения; Direct: #203/#207, arm64/x64, Developer ID/notarization, rollback и сохранность сторонних туннелей |
 | P2 | APL-MAC-PERAPP | Direct feasibility source-app attribution, helpers, DIRECT/PROXY и recovery; Store capability-gated, MDM отдельно |
 | P2 | Linux APL-LNX | DEB/RPM/AppImage, NetworkManager/Fly/KDE, install/update/uninstall и crash/reboot recovery; parity по техническим возможностям |

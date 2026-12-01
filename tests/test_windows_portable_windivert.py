@@ -56,6 +56,27 @@ class WindowsPortableWinDivertTests(unittest.TestCase):
         self.assertLess(verify, replace)
         self.assertNotIn("Remove-Item -LiteralPath $zip -Force", text)
 
+    def test_public_release_portable_is_enriched_before_upload(self):
+        workflow = (ROOT / ".github/workflows/windows-p0.yml").read_text(encoding="utf-8")
+        release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        self.assertIn("uses: ./.github/workflows/windows-p0.yml", release)
+        bundle = workflow.index("Build exact production WinDivert stack bundle")
+        enrich = workflow.index("Embed production WinDivert bootstrap into canonical portable")
+        verify = workflow.index("Verify exact promoted portable before upload")
+        upload = workflow.index("actions/upload-artifact@v4")
+        self.assertLess(bundle, enrich)
+        self.assertLess(enrich, verify)
+        self.assertLess(verify, upload)
+        self.assertIn("./tools/package_windows_portable_windivert.ps1", workflow[enrich:verify])
+        self.assertIn("steps.clean_build.outputs.zip_path", workflow[enrich:upload])
+        self.assertIn("windivert_stack_enabled", workflow[verify:upload])
+        self.assertIn("$build.zip_sha256", workflow[verify:upload])
+        self.assertIn("third_party_license_bundle.py --verify", workflow[verify:upload])
+        self.assertIn("Get-AuthenticodeSignature", workflow[verify:upload])
+        self.assertIn("portable_build_manifest_sha256", workflow[verify:upload])
+        self.assertIn("github.event.pull_request.head.sha || github.sha", workflow)
+        self.assertNotIn("windows_promoted_license_compliance.ps1", workflow[verify:upload])
+
     def test_rc_acceptance_requires_portable_windivert_sidecar(self):
         text = ACCEPTANCE.read_text(encoding="utf-8-sig")
         for token in (

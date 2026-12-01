@@ -119,8 +119,11 @@ def _collect_application():
 
 def _collect_proxy_state():
     settings = core.load_settings(migrate_legacy=False)
+    from windows_windivert_controller import routing_session_health
+    running = bool(core.is_running())
     return {
-        "engine_running": bool(core.is_running()),
+        "engine_running": running,
+        "application_routing_health": routing_session_health(core, running),
         "system_proxy_enabled": bool(core.system_proxy_enabled()),
         "network_restore_pending": bool(core.network_restore_pending()),
         "state_migration_blocked": bool(core.state_migration_blocked()),

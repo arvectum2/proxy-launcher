@@ -11,11 +11,13 @@ param(
     [string]$ExpectedApplicationSha256,
     [string]$NativeStackBundle,
     [string]$WinDivertStackBundle,
+    [string]$SignedWinDivertHelper,
     [switch]$AllowTestNativeStack,
     [switch]$WindowsAppExclusionsPreview
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($SignedWinDivertHelper -and -not $WinDivertStackBundle) { throw 'SignedWinDivertHelper requires WinDivertStackBundle.' }
 if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'Windows installer build must run on Windows.' }
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Set-Location $root
@@ -85,6 +87,7 @@ $previewModeHelperSha256 = $null
 $winDivertStackEnabled = $false
 $winDivertDependencyManifestSha256 = $null
 $winDivertServiceHelperSha256 = $null
+$winDivertHelperSigner = $null
 $winDivertServiceSha256 = $null
 if ($WindowsAppExclusionsPreview -and -not $NativeStackBundle) {
     throw 'WindowsAppExclusionsPreview requires -NativeStackBundle.'
@@ -232,7 +235,41 @@ if ($WinDivertStackBundle) {
         Copy-Item -LiteralPath (Join-Path $winDivertSource $name) -Destination $winDivertDest
     }
     $winDivertHelper = Join-Path $root 'installer\windivert_service_helper.ps1'
-    Copy-Item -LiteralPath $winDivertHelper -Destination $payload
+    $signedBuild = $false
+    if ($UseExistingPayload) {
+        $signedProperty = $buildResult.PSObject.Properties['authenticode_signed']
+        $signedBuild = $null -ne $signedProperty -and $signedProperty.Value -eq $true
+    }
+    if ($signedBuild -or $SignedWinDivertHelper) {
+        if (-not $SignedWinDivertHelper) { throw 'Signed WinDivert distribution requires a signed canonical maintenance helper.' }
+        $signedHelper = (Resolve-Path -LiteralPath $SignedWinDivertHelper).Path
+        $canonicalText = [IO.File]::ReadAllText($winDivertHelper).Replace([string][char]13+[char]10,[string][char]10).TrimEnd([char[]]@([char]13,[char]10))
+        $signedText = [IO.File]::ReadAllText($signedHelper).Replace([string][char]13+[char]10,[string][char]10)
+        $signatureStart = $signedText.IndexOf(([string][char]10+'# SIG # Begin signature block'),[StringComparison]::Ordinal)
+        if ($signatureStart -lt 0 -or
+            $signedText.Substring(0,$signatureStart).TrimEnd([char[]]@([char]13,[char]10)) -cne $canonicalText) {
+            throw 'Signed maintenance helper does not match the canonical script source.'
+        }
+        $appSignature = Get-AuthenticodeSignature -LiteralPath $exe
+        $nativeSignature = Get-AuthenticodeSignature -LiteralPath (Join-Path $winDivertDest 'ArvectumProxyWinDivertRoutingService.exe')
+        $helperSignature = Get-AuthenticodeSignature -LiteralPath $signedHelper
+        foreach ($sig in @($appSignature,$nativeSignature,$helperSignature)) {
+            if ($sig.Status.ToString() -cne 'Valid' -or -not $sig.SignerCertificate) {
+                throw 'Signed WinDivert distribution requires three valid signatures.'
+            }
+        }
+        $winDivertHelperSigner = $helperSignature.SignerCertificate.Thumbprint.ToUpperInvariant()
+        if ($appSignature.SignerCertificate.Thumbprint -ine $winDivertHelperSigner -or
+            $nativeSignature.SignerCertificate.Thumbprint -ine $winDivertHelperSigner) {
+            throw 'Signed WinDivert maintenance helper publisher mismatch.'
+        }
+        Copy-Item -LiteralPath $signedHelper -Destination (Join-Path $payload 'windivert_service_helper.ps1')
+        if ((Hash $signedHelper) -cne (Hash (Join-Path $payload 'windivert_service_helper.ps1'))) {
+            throw 'Signed maintenance helper staged bytes mismatch.'
+        }
+    } else {
+        Copy-Item -LiteralPath $winDivertHelper -Destination $payload
+    }
     $winDivertDependencyManifestSha256 = Hash (Join-Path $winDivertDest 'windivert-dependency.json')
     $winDivertServiceHelperSha256 = Hash (Join-Path $payload 'windivert_service_helper.ps1')
     $winDivertServiceSha256 = Hash (Join-Path $winDivertDest 'ArvectumProxyWinDivertRoutingService.exe')
@@ -322,6 +359,8 @@ $manifest = [ordered]@{
     windivert_stack_enabled=$winDivertStackEnabled
     windivert_dependency_manifest_sha256=$winDivertDependencyManifestSha256
     windivert_service_helper_sha256=$winDivertServiceHelperSha256
+    windivert_helper_authenticode_signed=[bool]$winDivertHelperSigner
+    windivert_helper_signer_thumbprint=$winDivertHelperSigner
     windivert_service_sha256=$winDivertServiceSha256
     third_party_license_manifest_sha256=(Hash (Join-Path $payload 'THIRD_PARTY_LICENSES\manifest.json'))
     inno_setup_version=$requiredInnoSetupVersion
@@ -344,6 +383,7 @@ if ($nativeStackEnabled) {
 if ($winDivertStackEnabled) {
     $isccArgs += "/DWinDivertStackPayloadDir=$(Join-Path $payload 'windivert')"
     $isccArgs += "/DWinDivertSourceCommit=$((git rev-parse HEAD).Trim())"
+    if ($winDivertHelperSigner) { $isccArgs += "/DSignedWinDivertHelper=1" }
 }
 if ($WindowsAppExclusionsPreview) {
     $isccArgs += '/DWindowsAppExclusionsPreview=1'

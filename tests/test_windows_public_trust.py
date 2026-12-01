@@ -1,4 +1,7 @@
 import json
+import os
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -138,6 +141,87 @@ class WindowsPublicTrustTests(unittest.TestCase):
             workflow,
         )
 
+    def test_native_service_signed_before_manifest_and_packaging(self):
+        builder = self.read("tools/build_windows_windivert_stack_bundle.ps1")
+        self.assertIn("[switch]$SignNativeService", builder)
+        self.assertIn("Native service production signing requires RFC 3161 timestamp URL.", builder)
+        self.assertLess(builder.index("@signOptions"), builder.index("sha256 = Hash $serviceOut"))
+        workflow = self.read(".github/workflows/windows-public-trust.yml")
+        self.assertLess(workflow.index("-SignNativeService"), workflow.index("Embed production WinDivert bootstrap into signed portable"))
+        self.assertIn("Portable native signed bytes mismatch.", workflow)
+        self.assertIn("Signed native manifest hash mismatch.", workflow)
+        self.assertIn("Installer native staged signed bytes mismatch.", workflow)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell admission")
+    def test_native_signing_admission_refuses_unsafe_options_before_build(self):
+        ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        script = ROOT/"tools/build_windows_windivert_stack_bundle.ps1"
+        cases = [
+            (["-SignNativeService"], "explicit governed signer identity"),
+            (["-SignNativeService","-CertificateThumbprint","1"*40,"-ExpectedPublisher","fixture"], "RFC 3161 timestamp URL"),
+            (["-SignNativeService","-CertificateThumbprint","1"*40,"-ExpectedPublisher","fixture","-SkipTimestamp"], "restricted to the isolated REL-016 CI smoke"),
+            (["-SkipTimestamp"], "require -SignNativeService"),
+        ]
+        with tempfile.TemporaryDirectory(prefix="apl-sign-guard-") as td:
+            output = Path(td)/"output"
+            stage = Path(td)/"stage"
+            for args, expected in cases:
+                with self.subTest(expected=expected):
+                    result = subprocess.run([str(ps),"-NoProfile","-File",str(script),
+                                             "-OutputDirectory",str(output),"-StageDirectory",str(stage),*args],
+                                            capture_output=True,timeout=15)
+                    self.assertNotEqual(result.returncode,0)
+                    self.assertIn(expected.encode(),result.stderr)
+                    self.assertFalse(output.exists())
+                    self.assertFalse(stage.exists())
+
+    def test_public_trust_gate_requires_native_service_evidence(self):
+        gate = self.read("tools/windows_public_trust_gate.ps1")
+        self.assertIn("[string]$NativeServicePath", gate)
+        self.assertIn("Native service signature evidence is absent", gate)
+        self.assertIn("foreach ($artifact in $artifacts)", gate)
+        self.assertIn("$null -eq $native -or $signers.Count -gt 1", gate)
+        self.assertIn("native_service = $native", gate)
+        self.assertIn("$RequirePublicReady -and $failures.Count -eq 0", gate)
+        self.assertIn("native_service_package_binding_requires_separate_exact_artifact_evidence = $true", gate)
+
+    def test_signed_native_helper_is_bound_before_packaging_and_elevation(self):
+        builder = self.read("tools/build_windows_installer.ps1")
+        self.assertIn("Signed maintenance helper does not match the canonical script source.", builder)
+        self.assertIn("Signed WinDivert maintenance helper publisher mismatch.", builder)
+        self.assertIn("SignedWinDivertHelper=1", builder)
+        self.assertLess(builder.index("Signed maintenance helper staged bytes mismatch."), builder.index("$winDivertServiceHelperSha256 = Hash"))
+        workflow = self.read(".github/workflows/windows-public-trust.yml")
+        self.assertIn("Sign canonical maintenance helper in isolated CI", workflow)
+        self.assertIn("AllSigned -File $path -Action Status -RequireSignedPayload", workflow)
+        native = self.read("installer/windivert_service_helper.ps1")
+        self.assertIn("Assert-GovernedNativeSigner (Join-Path $incoming $ServiceFile)", native)
+        self.assertIn("Assert-GovernedNativeSigner $servicePath", native)
+        self.assertIn("Governed native signer mismatch.", native)
+        self.assertIn("'AllSigned' } else { 'Bypass' }", native)
+        app = self.read("installer/upgrade_helper.ps1")
+        self.assertLess(app.index("Assert-SignedWinDivertPayload $manifest"), app.index("Invoke-PreviousRollback $previousExe"))
+        self.assertIn("Signed WinDivert payload publisher verification failed", app)
+        self.assertIn("Signed WinDivert maintenance policy missing or malformed", app)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell Authenticode admission")
+    def test_signed_native_mode_rejects_actual_unsigned_helper(self):
+        ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        with tempfile.TemporaryDirectory(prefix="apl-signed-helper-guard-") as td:
+            env = dict(os.environ, RUNNER_TEMP=td)
+            # Windows PowerShell 5.1 must discover its own module paths,
+            # not inherit the PowerShell 7 runner's module search path.
+            for key in list(env):
+                if key.casefold() == "psmodulepath":
+                    env.pop(key)
+
+            result = subprocess.run([str(ps),"-NoProfile","-NonInteractive","-File",
+                                     str(ROOT/"installer/windivert_service_helper.ps1"),
+                                     "-Action","Status","-RequireSignedPayload"],
+                                    env=env,capture_output=True,timeout=15)
+            self.assertNotEqual(result.returncode,0)
+            self.assertIn(b"Governed native signature is missing or invalid",b" ".join(result.stderr.split()))
+
     def test_authenticode_primitive_enforces_rsa_3072_profile(self):
         script = self.read("tools/windows_authenticode.ps1")
         self.assertIn("1.2.840.113549.1.1.1", script)
@@ -146,6 +230,22 @@ class WindowsPublicTrustTests(unittest.TestCase):
         self.assertIn("APL-REL-016", script)
         self.assertIn("'/fd', 'SHA256'", script)
         self.assertIn("'/tr', $TimestampUrl, '/td', 'SHA256'", script)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell 5.1 parser")
+    def test_public_trust_gate_parses_on_windows_powershell(self):
+        path = ROOT / "tools/windows_public_trust_gate.ps1"
+        self.assertTrue(path.read_bytes().startswith(b"\xef\xbb\xbf"))
+        ps = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        command = (
+            "$t=$null;$e=$null;"
+            "[System.Management.Automation.Language.Parser]::ParseFile("
+            "$env:APL_GATE_FIXTURE,[ref]$t,[ref]$e)|Out-Null;"
+            "if($e.Count){$e;exit 1}"
+        )
+        result = subprocess.run([str(ps),"-NoProfile","-Command",command],
+                                env=dict(os.environ,APL_GATE_FIXTURE=str(path)),
+                                capture_output=True,timeout=15)
+        self.assertEqual(result.returncode,0,result.stderr)
 
     def test_forbidden_shortcuts_are_explicit(self):
         contract = json.loads(self.read("release/APL_REL_016_WINDOWS_PUBLIC_TRUST_CONTRACT.json"))

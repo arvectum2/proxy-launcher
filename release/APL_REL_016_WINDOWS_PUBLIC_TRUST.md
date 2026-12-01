@@ -6,6 +6,19 @@
 **Immutable predecessor:** `v0.2.5`  
 **Owner:** ООО «Арвектум»
 
+## Scope decision - 2026-12-01
+
+Owner explicitly defers production Authenticode signing: current product
+scope is internal use and open-source development on GitHub. REL-016 is
+not a blocker for internal unsigned candidate acceptance. Preserve the
+signed build path and its isolated CI tests for future use; do not procure
+certificates, change trust stores on customer/owner devices, or mark
+unsigned builds as publicly trusted. Existing third-party driver hash and
+signature pins, exact CI artifact provenance, protected service layout,
+ordinary-proxy recovery and physical functionality checks remain required.
+Public signed distribution remains a separate decision and acceptance gate.
+Source collaboration does not authorize publishing a new binary release.
+
 ## 1. Goal
 
 APL-REL-016 closes the gap between governed Arvectum release evidence and a Windows executable that an ordinary unmanaged Windows machine can identify as coming from a trusted software publisher.
@@ -130,6 +143,31 @@ Embedded Authenticode signing changes PE bytes. The release order is therefore f
 13. publish only the exact verified set
 ```
 
+For a WinDivert-enabled package, the privileged
+`ArvectumProxyWinDivertRoutingService.exe` is also a governed PE. Build it
+using `tools/build_windows_windivert_stack_bundle.ps1 -SignNativeService`
+with explicit `-CertificateThumbprint`, `-ExpectedPublisher`,
+`-TimestampUrl` and, if needed, `-CertificateStoreLocation`. Sign and
+verify it **before** generating its native build manifest and embedding
+the stack into either portable or installer. Keep the pinned third-party
+driver and DLL bytes unchanged. Verify the signed native hash in the
+portable, installer staging and exact installed candidate. The CI-only
+ephemeral certificate is not production provenance.
+
+The canonical signed installer also requires the signed
+windivert_service_helper.ps1 via -SignedWinDivertHelper <path> in
+tools/build_windows_installer.ps1. Sign a copy of the canonical helper,
+not the tracked source. The builder compares normalized source text,
+requires valid signatures and the same certificate for application,
+native service and helper, and hashes exact signed helper bytes before
+compilation. Signed native invocation requests AllSigned and rechecks
+publisher identity, including the staged image and rollback predecessor.
+Certificate rotation requires a separately governed transition.
+Execution policy and same-signer checks alone are not a privilege
+boundary, protected bootstrap, or proof of RFC 3161 timestamping.
+Ephemeral CI signing/status smoke is not production signing. Record
+independent governed signing and timestamp evidence before release.
+
 Never calculate final hashes before the last embedded-signature byte change. Never sign the application after it has already been zipped without rebuilding the ZIP. Never run the Russian detached-signature ceremony over a set that will later be mutated by Authenticode.
 
 Canonical helpers:
@@ -204,6 +242,13 @@ For `-RequirePublicReady`, require:
 10. Defender enabled with no candidate-specific detection;
 11. actual SmartScreen outcome recorded;
 12. Smart App Control outcome recorded when enforced.
+
+The gate requires `-NativeServicePath` for the exact bundled/installed
+routing service. Its signature, publisher, signer, key profile and chain
+must pass the same checks; missing or invalid native evidence fails the
+gate. Supply separate exact package/manifest/installation binding evidence:
+an arbitrary signed service file is not evidence of the contents of Setup.
+The production RFC 3161 signing and timestamp evidence remain mandatory.
 
 The gate emits JSON evidence rather than relying on screenshots alone.
 

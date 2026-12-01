@@ -240,7 +240,10 @@ class ReleaseScriptTests(unittest.TestCase):
         self.assertIn("if CurStep = ssPostInstall", post_install)
         self.assertIn("CacheRepairInstaller();", post_install)
         self.assertIn("InstallVerifiedPayload();", post_install)
-        self.assertLess(post_install.index("CacheRepairInstaller();"), post_install.index("InstallVerifiedPayload();"))
+        native, legacy = post_install.split("#ifdef WinDivertStackPayloadDir", 1)[1].split("#else", 1)
+        self.assertIn("InstallVerifiedPayload();", native)
+        self.assertNotIn("CacheRepairInstaller();", native)
+        self.assertLess(legacy.index("CacheRepairInstaller();"), legacy.index("InstallVerifiedPayload();"))
         self.assertNotIn("RunEmbeddedHelper('upgrade_helper.ps1'", post_install)
 
     def test_installer_workflow_waits_for_gui_processes(self):

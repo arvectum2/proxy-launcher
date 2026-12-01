@@ -22,7 +22,7 @@ MAJOR.MINOR.PATCH
 While product versions are below `1.0.0` (e.g. `0.2.3`), minor releases may contain non-backward-compatible improvements, accompanied by mandatory release notes.
 
 ### Current Version Status
-* **Canonical Product Version:** `0.2.16`
+* **Canonical Product Version:** `0.2.17` (candidate; public desktop release remains 0.2.16)
 * The presence of a version number in code or documentation indicates the software version baseline, **not** that a public release has already been published.
 
 ## 3. Engineering Milestones vs. Product Versions

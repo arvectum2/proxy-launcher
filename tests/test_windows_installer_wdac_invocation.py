@@ -12,7 +12,7 @@ class WindowsInstallerWdacInvocationTests(unittest.TestCase):
             if "Result := Exec(PowerShell" in line
         ]
 
-        self.assertEqual(len(exec_lines), 3, exec_lines)
+        self.assertEqual(len(exec_lines), 2, exec_lines)
         self.assertTrue(
             all(" -File " not in line for line in exec_lines),
             exec_lines,
@@ -26,13 +26,13 @@ class WindowsInstallerWdacInvocationTests(unittest.TestCase):
         self.assertIn("HelperPath", embedded)
         self.assertNotIn(" -File ", embedded)
 
-        windivert = installer[
-            installer.index("function RunElevatedWinDivertInstall"):
-            installer.index("function HelperArguments")
-        ]
-        self.assertIn("-ExecutionPolicy Bypass", windivert)
-        self.assertIn("HelperPath", windivert)
-        self.assertIn("Result := Exec(PowerShell, Arguments", windivert)
+        helper = Path("installer/upgrade_helper.ps1").read_text(encoding="utf-8")
+        windivert = helper[helper.index("function Invoke-WinDivertHandover"):
+                          helper.index("function Start-RuntimeAndVerify")]
+        self.assertIn("$policy = if ($signed) { 'AllSigned' } else { 'Bypass' }", windivert)
+        self.assertIn("Assert-SignedWinDivertPayload $Manifest", windivert)
+        self.assertIn(" -RequireSignedPayload", windivert)
+        self.assertIn("Start-Process -FilePath $powershell", windivert)
         self.assertNotIn(" -File ", windivert)
 
 

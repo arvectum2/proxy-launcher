@@ -41,18 +41,43 @@ def _is_windows() -> bool:
     return sys.platform.lower().startswith("win")
 
 
+def _native_product_root() -> str:
+    # Fixed locations, never a path supplied by a mutable installed marker.
+    if _is_windows():
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion",
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            program_files = winreg.QueryValueEx(key, "ProgramFilesDir")[0]
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders",
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            common = winreg.QueryValueEx(key, "Common AppData")[0]
+    else:
+        program_files = os.environ.get("ProgramFiles") or r"C:\Program Files"
+        common = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    if not program_files or not common:
+        raise ValueError("Windows native layout roots unavailable")
+    return _select_native_product_root(common, program_files)
+
+
+def _select_native_product_root(common: str, program_files: str) -> str:
+    legacy = os.path.join(common, "Arvectum", "ProxyLauncher")
+    protected = os.path.join(program_files, "Arvectum-WinDivert")
+    legacy_present = any(os.path.lexists(os.path.join(legacy, name))
+                         for name in ("WinDivert", MARKER_FILENAME))
+    protected_present = os.path.lexists(protected)
+    if legacy_present and protected_present:
+        raise ValueError("ambiguous installed native layouts")
+    return legacy if legacy_present else protected
+
+
 def install_root() -> str:
-    root = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    return os.path.join(
-        root, "Arvectum", "ProxyLauncher", "WinDivert"
-    )
+    return os.path.join(_native_product_root(), "WinDivert")
 
 
 def marker_path() -> str:
-    root = os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
-    return os.path.join(
-        root, "Arvectum", "ProxyLauncher", MARKER_FILENAME
-    )
+    return os.path.join(_native_product_root(), MARKER_FILENAME)
 
 
 def current_application_source_commit() -> Optional[str]:
@@ -566,14 +591,18 @@ def windows_windivert_stack_readiness(
             "WinDivert backend can only be verified on Windows",
         )
 
-    path = marker_path() if state_path is None else str(
-        state_path
-    )
+    try:
+        root = install_root()
+        path = marker_path() if state_path is None else str(state_path)
+    except (OSError, ValueError):
+        return _fail("layout_conflict", "WinDivert installation layout is unavailable or ambiguous")
     if not os.path.isfile(path):
         return _fail(
             "not_installed",
             "WinDivert routing stack marker is absent",
         )
+    if state_path is None and _normalize_service_path(os.path.dirname(path)) != _normalize_service_path(os.path.dirname(root)):
+        return _fail("layout_conflict", "WinDivert installation layout changed during observation")
     try:
         with open(path, "r", encoding="utf-8") as stream:
             payload = json.load(stream)
@@ -583,7 +612,7 @@ def windows_windivert_stack_readiness(
             "WinDivert routing stack marker is unreadable",
         )
 
-    expected_root = _normalize_service_path(install_root())
+    expected_root = _normalize_service_path(root)
     recorded_root = _normalize_service_path(
         str(payload.get("install_root") or "")
     )
@@ -647,18 +676,18 @@ def windows_windivert_stack_readiness(
         )
 
     service_path = os.path.join(
-        install_root(), SERVICE_FILENAME
+        root, SERVICE_FILENAME
     )
     required = {
         service_path: str(service.get("sha256") or "").lower(),
         os.path.join(
-            install_root(), WINDIVERT_DLL_FILENAME
+            root, WINDIVERT_DLL_FILENAME
         ): WINDIVERT_X64_DLL_SHA256,
         os.path.join(
-            install_root(), WINDIVERT_DRIVER_FILENAME
+            root, WINDIVERT_DRIVER_FILENAME
         ): WINDIVERT_X64_DRIVER_SHA256,
         os.path.join(
-            install_root(), WINDIVERT_LICENSE_FILENAME
+            root, WINDIVERT_LICENSE_FILENAME
         ): WINDIVERT_LICENSE_SHA256,
     }
     for file_path, expected_hash in required.items():
@@ -720,7 +749,7 @@ def windows_windivert_stack_readiness(
         ),
         "backend": "windivert",
         "version": WINDIVERT_VERSION,
-        "install_root": install_root(),
+        "install_root": root,
         "service_name": SERVICE_NAME,
         "driver_signer_thumbprint":
             WINDIVERT_DRIVER_SIGNER_THUMBPRINT,

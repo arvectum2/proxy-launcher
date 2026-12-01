@@ -242,6 +242,9 @@ def _write_pid_record(pid, exe_path):
         "exe_path": os.path.realpath(str(exe_path)),
         "identity": os.path.normcase(os.path.realpath(core.install_dir())),
     }
+    if core.is_windows() and record["created"] is None:
+        core._log("pid write refused: Windows process creation time unavailable")
+        return False
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with io.open(temp_path, "w", encoding="utf-8") as stream:
