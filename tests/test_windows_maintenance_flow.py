@@ -9,6 +9,13 @@ class WindowsMaintenanceFlowTests(unittest.TestCase):
     def read(self, relative):
         return (ROOT / relative).read_text(encoding="utf-8-sig")
 
+    def test_uninstall_recovers_application_before_native_removal(self):
+        iss = self.read("installer/ArvectumProxyLauncher.iss")
+        step = iss[iss.index("function InitializeUninstall(): Boolean;"):]
+        self.assertLess(step.index("RunInstalledUninstallHelper(ErrorText)"),
+                        step.index("RunInstalledWinDivertUninstallHelper(ErrorText)"))
+        self.assertIn("exit;", step[:step.index("RunInstalledWinDivertUninstallHelper(ErrorText)")])
+
     def test_repair_is_cached_and_removed_with_the_install(self):
         iss = self.read("installer/ArvectumProxyLauncher.iss")
         self.assertIn('RepairExeName "Arvectum Proxy Launcher Repair.exe"', iss)

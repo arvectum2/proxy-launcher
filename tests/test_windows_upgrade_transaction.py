@@ -137,6 +137,12 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
             intent = local/"Arvectum/ProxyLauncher/installer-handover-pending.json"
             if mode == "target-stop-fails":
                 self.assertTrue(intent.exists(),log)
+                recovery=intent.parent/"installer-handover-backup"
+                self.assertEqual((recovery/"previous-build-manifest.json").read_bytes(),old_mf)
+                self.assertEqual((recovery/"previous-repair.exe").read_bytes(),b"old repair")
+                record=json.loads(intent.read_text(encoding="utf-8-sig"))
+                self.assertEqual(record["previous_manifest_sha256"].lower(),hashlib.sha256(old_mf).hexdigest())
+                self.assertEqual(record["previous_target_sha256"].lower(),hashlib.sha256(old).hexdigest())
                 self.assertEqual(exe.read_bytes(), new, log)
                 self.assertEqual(Path(str(exe)+".old").read_bytes(),old,log)
                 self.assertEqual(mf.read_bytes(),incoming,log)
@@ -148,6 +154,17 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
                 self.assertEqual(retry.returncode,1)
                 self.assertIn("unresolved installer handover", (local/"Arvectum/ProxyLauncher/install.log").read_text(encoding="utf-8-sig"))
                 self.assertEqual(Path(str(exe)+".old").read_bytes(),old)
+                # Both advisory artifacts independently block the real uninstaller,
+                # before any network/process/registry mutation.
+                uninstaller = ROOT/"installer/uninstall_helper.ps1"
+                for remove_intent in (False,True):
+                    if remove_intent: intent.unlink()
+                    result=subprocess.run([str(ps),"-NoProfile","-File",str(uninstaller),
+                        "-InstallRoot",str(target)],env=env,capture_output=True,timeout=30)
+                    self.assertEqual(result.returncode,1)
+                    self.assertIn("uninstall blocked until verified recovery",
+                        (local/"Arvectum/ProxyLauncher/install.log").read_text(encoding="utf-8-sig"))
+                    self.assertEqual((recovery/"previous-repair.exe").read_bytes(),b"old repair")
                 return
             self.assertEqual(exe.exists(), existing or good, log)
             self.assertEqual(mf.exists(), existing or good, log)
@@ -176,6 +193,7 @@ function Stop-OwnedProcess([string]$Exe) { $script:stopped=$true }
                 self.assertNotIn("FIXTURE restart previous-version recovery",log)
             if good:
                 self.assertFalse(intent.exists(),log)
+                self.assertFalse((intent.parent/"installer-handover-backup").exists(),log)
                 self.assertIn("native handover accepted",log)
                 self.assertIn("transactional runtime handover committed",log)
 

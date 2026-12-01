@@ -15,6 +15,7 @@ $LogPath = Join-Path $StateRoot 'install.log'
 $RunPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $RecoveryRunName = 'ArvectumProxyLauncherRecovery'
 $HandoverIntentPath = Join-Path $StateRoot 'installer-handover-pending.json'
+$HandoverBackupRoot = Join-Path $StateRoot 'installer-handover-backup'
 New-Item -ItemType Directory -Force -Path $StateRoot | Out-Null
 
 function Write-InstallLog([string]$Message) {
@@ -100,8 +101,21 @@ function Remove-StaleRecoveryRun([string]$ExpectedExe) {
   }
 }
 
+function Clear-HandoverBackup {
+  if ((Get-Item -LiteralPath $HandoverBackupRoot -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'handover backup is a reparse point; preserved for review'
+  }
+  $known = @('previous-build-manifest.json','previous-repair.exe')
+  $items = @(Get-ChildItem -LiteralPath $HandoverBackupRoot -Force)
+  if (@($items | Where-Object { $_.PSIsContainer -or $_.Name -notin $known -or ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) }).Count) {
+    throw 'unexpected handover backup contents; preserved for review'
+  }
+  foreach ($item in $items) { Remove-Item -LiteralPath $item.FullName -Force -ErrorAction Stop }
+  Remove-Item -LiteralPath $HandoverBackupRoot -Force -ErrorAction Stop
+}
+
 function Assert-PreflightRecoverySafe([string]$PreviousExe) {
-  if (Test-Path -LiteralPath $HandoverIntentPath) {
+  if ((Test-Path -LiteralPath $HandoverIntentPath) -or (Test-Path -LiteralPath $HandoverBackupRoot)) {
     throw 'unresolved installer handover; explicit verified recovery required before maintenance'
   }
   $backups = @(Get-RecoveryBackups)
@@ -444,46 +458,56 @@ try {
   $previousMoved = $false
   $incomingMoved = $false
   $previousManifest = Join-Path $InstallRoot 'build_manifest.json'
-  $manifestBackup = Join-Path $PayloadRoot 'previous-build-manifest.json'
+  $manifestBackup = Join-Path $HandoverBackupRoot 'previous-build-manifest.json'
   $manifestExisted = Test-Path -LiteralPath $previousManifest -PathType Leaf
   $manifestPublished = $false
   $repair = Join-Path $InstallRoot 'Arvectum Proxy Launcher Repair.exe'
   $repairStaged = Join-Path $PayloadRoot 'incoming-repair.exe'
-  $repairBackup = Join-Path $PayloadRoot 'previous-repair.exe'
+  $repairBackup = Join-Path $HandoverBackupRoot 'previous-repair.exe'
   $repairExisted = Test-Path -LiteralPath $repair -PathType Leaf
   $repairChanged = $false
   $repairNeedsCopy = $false
-  if ($WinDivertPayloadRoot) {
-    if ($KeepRepairInstaller) {
-      if ($RepairInstallerSource -or -not $repairExisted) { throw 'invalid cached repair admission' }
-      Write-InstallLog 'running cached repair installer preserved'
-    } else {
-      if (-not $RepairInstallerSource -or -not (Test-Path -LiteralPath $RepairInstallerSource -PathType Leaf)) {
-        throw 'native handover requires the repair installer source'
-      }
-      $repairNeedsCopy = -not (Test-ExactPath $RepairInstallerSource $repair)
-    }
-    if ($repairNeedsCopy) {
-      $repairHash = Get-Sha256 $RepairInstallerSource
-      Copy-Item -LiteralPath $RepairInstallerSource -Destination $repairStaged
-      if ((Get-Sha256 $repairStaged) -ine $repairHash) { throw 'staged repair installer mismatch' }
-      if ($repairExisted) {
-        Copy-Item -LiteralPath $repair -Destination $repairBackup
-        if ((Get-Sha256 $repairBackup) -ine (Get-Sha256 $repair)) { throw 'repair backup mismatch' }
-      }
-    }
-  }
-  if ($WinDivertPayloadRoot -and $manifestExisted) {
-    if (Test-Path -LiteralPath $manifestBackup) { throw 'manifest backup already exists' }
-    Copy-Item -LiteralPath $previousManifest -Destination $manifestBackup
-    if ((Get-Sha256 $manifestBackup) -ine (Get-Sha256 $previousManifest)) { throw 'previous manifest backup mismatch' }
-  }
-
+  $backupCreated = $false
+  $stageTouched = $false
+  $previousTargetHash = $null
+  if ($targetExistedBefore) { $previousTargetHash = Get-Sha256 $targetExe }
+  $committed = $false
   try {
+    if ($WinDivertPayloadRoot) {
+      # Keep predecessor metadata outside Inno's disposable extraction root.
+      # No force, no recursive deletion of an unknown pre-existing directory.
+      New-Item -ItemType Directory -Path $HandoverBackupRoot -ErrorAction Stop | Out-Null
+      $backupCreated = $true
+      if ($KeepRepairInstaller) {
+        if ($RepairInstallerSource -or -not $repairExisted) { throw 'invalid cached repair admission' }
+        Write-InstallLog 'running cached repair installer preserved'
+      } else {
+        if (-not $RepairInstallerSource -or -not (Test-Path -LiteralPath $RepairInstallerSource -PathType Leaf)) {
+          throw 'native handover requires the repair installer source'
+        }
+        $repairNeedsCopy = -not (Test-ExactPath $RepairInstallerSource $repair)
+      }
+      if ($repairNeedsCopy) {
+        $repairHash = Get-Sha256 $RepairInstallerSource
+        Copy-Item -LiteralPath $RepairInstallerSource -Destination $repairStaged
+        if ((Get-Sha256 $repairStaged) -ine $repairHash) { throw 'staged repair installer mismatch' }
+        if ($repairExisted) {
+          Copy-Item -LiteralPath $repair -Destination $repairBackup
+          if ((Get-Sha256 $repairBackup) -ine (Get-Sha256 $repair)) { throw 'repair backup mismatch' }
+        }
+      }
+    }
+    if ($WinDivertPayloadRoot -and $manifestExisted) {
+      if (Test-Path -LiteralPath $manifestBackup) { throw 'manifest backup already exists' }
+      Copy-Item -LiteralPath $previousManifest -Destination $manifestBackup
+      if ((Get-Sha256 $manifestBackup) -ine (Get-Sha256 $previousManifest)) { throw 'previous manifest backup mismatch' }
+    }
+
     # Stage and hash-verify the incoming binary before touching the live runtime.
     New-Item -ItemType Directory -Force -Path $InstallRoot | Out-Null
     $staged = "$targetExe.installing"
     $old = "$targetExe.old"
+    $stageTouched = $true
     Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
     Copy-Item -LiteralPath $payloadExe -Destination $staged -Force
     if ((Get-Sha256 $staged) -ine $manifest.application_sha256) { throw 'staged application SHA256 verification failed' }
@@ -497,6 +521,9 @@ try {
         source_commit = [string]$manifest.source_commit
         incoming_sha256 = [string]$manifest.application_sha256
         previous_sha256 = $previousExeHash
+        previous_target_sha256 = $previousTargetHash
+        previous_manifest_sha256 = $(if ($manifestExisted) { Get-Sha256 $manifestBackup } else { $null })
+        previous_repair_sha256 = $(if ($repairExisted -and $repairNeedsCopy) { Get-Sha256 $repairBackup } else { $null })
         previous_runtime_active = $previousRuntimeActive
       } | ConvertTo-Json -Compress
       New-Item -ItemType File -Path $HandoverIntentPath -Value $intent -ErrorAction Stop | Out-Null
@@ -543,17 +570,21 @@ try {
       Start-RuntimeAndVerify $targetExe 'new-version'
     }
 
+    # Keep both recovery records until the application handover has committed.
+    $committed = $true
     if (Test-Path -LiteralPath $old -PathType Leaf) { Remove-Item -LiteralPath $old -Force }
-    # This is the commit boundary. Failure removing the advisory receipt must
-    # not enter the rollback path after the predecessor has been discarded.
-    if ($intentCreated) {
-      try { Remove-Item -LiteralPath $HandoverIntentPath -Force -ErrorAction Stop }
-      catch { Write-InstallLog 'WARNING: committed handover receipt retained; explicit review required' }
-    }
+    if ($backupCreated) { Clear-HandoverBackup }
+    if ($intentCreated) { Remove-Item -LiteralPath $HandoverIntentPath -Force -ErrorAction Stop }
     Write-InstallLog 'transactional runtime handover committed'
   } catch {
     $handoverError = $_
     Write-InstallLog "transactional handover failure: $($handoverError.Exception.Message)"
+    if ($WinDivertPayloadRoot -and -not $backupCreated) { throw $handoverError }
+    if ($committed) {
+      # Cleanup failure after commit is not permission to remove the new EXE.
+      Write-InstallLog 'CRITICAL: post-commit cleanup incomplete; installed candidate retained'
+      throw $handoverError
+    }
     if ($incomingMoved) {
       try { Stop-TargetRuntimeBestEffort $targetExe }
       catch {
@@ -563,13 +594,22 @@ try {
     }
 
     try {
+      if ($previousMoved) {
+        if (-not (Test-Path -LiteralPath $old -PathType Leaf) -or
+            (Get-Sha256 $old) -ine $previousTargetHash) {
+          throw 'previous target backup missing or changed; candidate retained'
+        }
+      }
       if ($incomingMoved -and (Test-Path -LiteralPath $targetExe -PathType Leaf)) {
         Remove-Item -LiteralPath $targetExe -Force -ErrorAction Stop
       }
       if ($previousMoved -and (Test-Path -LiteralPath $old -PathType Leaf)) {
         Move-Item -LiteralPath $old -Destination $targetExe -Force
       }
-      if (Test-Path -LiteralPath $staged -PathType Leaf) {
+      if ($previousMoved -and (Get-Sha256 $targetExe) -ine $previousTargetHash) {
+        throw 'previous target rollback hash mismatch'
+      }
+      if ($stageTouched -and (Test-Path -LiteralPath $staged -PathType Leaf)) {
         Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
       }
       if ($manifestPublished) {
@@ -624,9 +664,11 @@ try {
         Write-InstallLog "CRITICAL: previous runtime restart failed after handover failure: $($_.Exception.Message)"
       }
     }
-    if ($intentCreated -and $rollbackVerified -and $nativeUnchanged -and $previousRestartVerified) {
-      try { Remove-Item -LiteralPath $HandoverIntentPath -Force -ErrorAction Stop }
-      catch { Write-InstallLog 'WARNING: verified rollback receipt retained; explicit review required' }
+    if ($rollbackVerified -and $nativeUnchanged -and ($previousRestartVerified -or -not $intentCreated)) {
+      try {
+        if ($backupCreated) { Clear-HandoverBackup }
+        if ($intentCreated) { Remove-Item -LiteralPath $HandoverIntentPath -Force -ErrorAction Stop }
+      } catch { Write-InstallLog 'WARNING: verified rollback receipt retained; explicit review required' }
     }
     if ($nativeAccepted -and -not $nativeUnchanged) {
       Write-InstallLog 'WARNING: native update succeeded before application failure; native rollback not verified'

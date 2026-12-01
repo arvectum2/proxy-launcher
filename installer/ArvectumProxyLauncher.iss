@@ -349,14 +349,15 @@ end;
 function InitializeUninstall(): Boolean;
 var ErrorText: String;
 begin
-#ifdef WinDivertStackPayloadDir
-  Result := RunInstalledWinDivertUninstallHelper(ErrorText);
+  // Restore the application's owned routes/network before removing native support.
+  Result := RunInstalledUninstallHelper(ErrorText);
   if not Result then begin
     SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
     exit;
   end;
-#endif
-  Result := RunInstalledUninstallHelper(ErrorText);
+#ifdef WinDivertStackPayloadDir
+  Result := RunInstalledWinDivertUninstallHelper(ErrorText);
   if not Result then
     SuppressibleMsgBox(ErrorText, mbError, MB_OK, IDOK);
+#endif
 end;
