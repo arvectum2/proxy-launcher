@@ -19,11 +19,15 @@ permissions:
 jobs:
   gateway:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.15.3"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
       - name: Compile
         run: python -m py_compile free_gateway/*.py tests/test_free_gateway.py
       - name: Test
